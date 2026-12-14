@@ -42,7 +42,7 @@ dependencies = [
 [project.optional-dependencies]
 cams = ["requests"]
 climatedt = ["cfgrib", "destinelab", "polytope-client"]
-era5 = ["cdsapi", "cfgrib"]
+era5 = ["cdsapi", "cfgrib", "ecmwf-api-client"]
 
 [project.urls]
 Documentation = "https://grid4earth.eu/healpix-convert/"
