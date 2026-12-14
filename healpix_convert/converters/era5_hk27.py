@@ -533,7 +533,7 @@ class ERA5HK27Source:
                     f"missing, paramId {params}"
                 )
         if problems:
-            raise ValueError("ERA5 GRIB incomplete: " + "; ".join(problems))
+            raise ValueError("GRIB incomplete: " + "; ".join(problems))
 
     def provenance(self) -> dict[str, Any]:
         """Requests, how each file was obtained, and the method settings."""

@@ -143,6 +143,60 @@ def _nonnegative(var: str, meta: tuple[str, str, str]) -> bool:
     return "optical_depth" in meta[0] or var.endswith("aod550") or var.startswith("aod")
 
 
+def ads_key() -> str:
+    """The ADS API key, from ``~/.adsapirc`` or ``~/.cdsapirc`` (never logged)."""
+    for rc in ("~/.adsapirc", "~/.cdsapirc"):
+        path = os.path.expanduser(rc)
+        if os.path.exists(path):
+            with open(path) as f:
+                return next(
+                    line.split(":", 1)[1].strip()
+                    for line in f
+                    if line.startswith("key:")
+                )
+    raise FileNotFoundError("no ADS key: ~/.adsapirc or ~/.cdsapirc")
+
+
+def ads_retrieve(req: dict[str, Any], nc_path: Path, key: str) -> None:
+    """Run one ADS request (``{"dataset", "inputs"}``) and write its result to
+    ``nc_path`` (written aside, then renamed)."""
+    log.info(f"Downloading CAMS {req['dataset']} → {nc_path}")
+    headers = {"PRIVATE-TOKEN": key, "Content-Type": "application/json"}
+    base = f"{ADS_URL.rstrip('/')}/retrieve/v1"
+
+    r = requests.post(
+        f"{base}/processes/{req['dataset']}/execution",
+        headers=headers,
+        json={"inputs": req["inputs"]},
+        timeout=30,
+    )
+    r.raise_for_status()
+    job_id = r.json()["jobID"]
+    log.info(f"  job: {job_id}")
+
+    for _ in range(120):
+        j = requests.get(f"{base}/jobs/{job_id}", headers=headers, timeout=10).json()
+        log.info(f"  status: {j['status']}")
+        if j["status"] == "successful":
+            break
+        if j["status"] == "failed":
+            raise RuntimeError(f"CAMS job {job_id} failed")
+        time_lib.sleep(15)
+
+    dl_url = requests.get(
+        f"{base}/jobs/{job_id}/results", headers=headers, timeout=10
+    ).json()["asset"]["value"]["href"]
+    with requests.get(dl_url, stream=True, timeout=300) as resp:
+        resp.raise_for_status()
+        # a partial file is never taken for the cache: written aside, then renamed
+        part = nc_path.with_name(nc_path.name + ".part")
+        with open(part, "wb") as fout:
+            for chunk in resp.iter_content(1024 * 1024):
+                fout.write(chunk)
+        part.replace(nc_path)
+    log.info("CAMS download complete.")
+
+
 class CAMSConverter:
     """
     Converter for CAMS EAC4 aerosol reanalysis to EOPF-DGGS HEALPix zarr.
@@ -369,67 +423,22 @@ class CAMSConverter:
             "inputs": {
                 "variable": [v[0] for v in self.variables.values()],
                 "date": self.date,
-                "time": [t[:5] for t in self.times]
-                if len(self.times) > 1
-                else self.times[0][:5],
+                "time": (
+                    [t[:5] for t in self.times]
+                    if len(self.times) > 1
+                    else self.times[0][:5]
+                ),
                 "format": "netcdf",
                 **self.request,
             },
         }
 
     def _ads_key(self) -> str:
-        for rc in ("~/.adsapirc", "~/.cdsapirc"):
-            path = os.path.expanduser(rc)
-            if os.path.exists(path):
-                with open(path) as f:
-                    return next(
-                        line.split(":", 1)[1].strip()
-                        for line in f
-                        if line.startswith("key:")
-                    )
-        raise FileNotFoundError("no ADS key: ~/.adsapirc or ~/.cdsapirc")
+        return ads_key()
 
     def _download(self, nc_path: Path) -> None:
         """Download CAMS EAC4 via ADS REST API (bypasses cdsapi to avoid grid injection)."""
-        log.info(f"Downloading CAMS {self.dataset} → {nc_path}")
-        key = self._ads_key()
-        headers = {"PRIVATE-TOKEN": key, "Content-Type": "application/json"}
-        base = f"{ADS_URL.rstrip('/')}/retrieve/v1"
-
-        req = self.requests()
-        r = requests.post(
-            f"{base}/processes/{req['dataset']}/execution",
-            headers=headers,
-            json={"inputs": req["inputs"]},
-            timeout=30,
-        )
-        r.raise_for_status()
-        job_id = r.json()["jobID"]
-        log.info(f"  job: {job_id}")
-
-        for _ in range(120):
-            j = requests.get(
-                f"{base}/jobs/{job_id}", headers=headers, timeout=10
-            ).json()
-            log.info(f"  status: {j['status']}")
-            if j["status"] == "successful":
-                break
-            if j["status"] == "failed":
-                raise RuntimeError(f"CAMS job {job_id} failed")
-            time_lib.sleep(15)
-
-        dl_url = requests.get(
-            f"{base}/jobs/{job_id}/results", headers=headers, timeout=10
-        ).json()["asset"]["value"]["href"]
-        with requests.get(dl_url, stream=True, timeout=300) as resp:
-            resp.raise_for_status()
-            # a partial file is never taken for the cache: written aside, then renamed
-            part = nc_path.with_name(nc_path.name + ".part")
-            with open(part, "wb") as fout:
-                for chunk in resp.iter_content(1024 * 1024):
-                    fout.write(chunk)
-            part.replace(nc_path)
-        log.info("CAMS download complete.")
+        ads_retrieve(self.requests(), nc_path, self._ads_key())
 
     def _load_dataset(self, nc_path: Path) -> None:
         if self._ds is None:
