@@ -1036,3 +1036,57 @@ class ERA5Converter:
             links=[],
             assets={},
         )
+
+
+# ── Short forecasts (type=fc): mean rates over the hour ending at validity ──
+#: base times of the ERA5 short forecasts that carry the hourly mean rates
+FORECAST_BASE_HOURS = (6, 18)
+#: steps of one forecast used for the hourly means: 1 to 12 hours
+FORECAST_STEPS = range(1, 13)
+
+
+def forecast_base(valid: datetime) -> tuple[datetime, int]:
+    """``(base time, step in hours)`` of the ERA5 short forecast whose hourly
+    mean rate ends at ``valid``.
+
+    ERA5 starts a short forecast at 06 and 18 UTC and uses steps 1 to 12:
+    07-18 UTC come from 06 UTC of the same day, 19-23 UTC from 18 UTC of the
+    same day, 00-06 UTC from 18 UTC of the day before. ``valid`` must be on
+    the hour.
+    """
+    if (valid.minute, valid.second, valid.microsecond) != (0, 0, 0):
+        raise ValueError(f"{valid} is not on the hour")
+    day = valid.replace(hour=0)
+    if 7 <= valid.hour <= 18:
+        base = day + timedelta(hours=6)
+    elif valid.hour >= 19:
+        base = day + timedelta(hours=18)
+    else:
+        base = day - timedelta(hours=6)  # 18 UTC of the day before
+    step = (valid - base) // timedelta(hours=1)
+    assert step in FORECAST_STEPS, (valid, base, step)
+    return base, step
+
+
+def forecast_requests(valid_times: Sequence[datetime]) -> list[dict[str, str]]:
+    """The MARS fields (``date``, ``time``, ``step``) of the short forecasts
+    holding the hourly mean rates that end at ``valid_times``.
+
+    One request per base hour (06, 18). MARS takes every date with every step,
+    so a request may hold a few fields more than asked for (at the ends of the
+    period); they are dropped when the GRIB is read, by validity time.
+    """
+    by_hour: dict[int, tuple[set[str], set[int]]] = {}
+    for valid in valid_times:
+        base, step = forecast_base(valid)
+        dates, steps = by_hour.setdefault(base.hour, (set(), set()))
+        dates.add(f"{base:%Y-%m-%d}")
+        steps.add(step)
+    return [
+        {
+            "date": "/".join(sorted(dates)),
+            "time": f"{hour:02d}:00:00",
+            "step": "/".join(str(s) for s in sorted(steps)),
+        }
+        for hour, (dates, steps) in sorted(by_hour.items())
+    ]
