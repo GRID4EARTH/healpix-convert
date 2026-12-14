@@ -248,6 +248,8 @@ class ERA5PrepareResult:
     pressure_levels: list[int] = field(default_factory=list)
     #: expver of each analysis time of each group (0001 ERA5, 0005 ERA5T)
     expvers: dict[str, list[str]] = field(default_factory=dict)
+    #: number of work units of convert_batch()
+    n_batches: int = 0
 
 
 class ERA5Converter:
@@ -295,8 +297,15 @@ class ERA5Converter:
     With several times, each group gets a ``time`` coordinate (the enda and oper
     groups may have different times).
 
-    Memory: each process converting chunks keeps the full HEALPix map of every
-    variable at every time (``12 * 4**level`` float32 values: 0.75 MiB at
+    Work units: ``convert_group(i)`` for ``i < n_chunks`` writes one spatial
+    chunk of every variable; ``convert_batch(i)`` for ``i < n_batches`` writes
+    the whole globe of one variable (and pressure level) for one zarr chunk of
+    times, then frees its maps. Use one or the other: both write the same
+    values. With batches, memory stays at ``time_chunk`` maps whatever the
+    number of variables, levels and times.
+
+    Memory with ``convert_group``: each process keeps the full HEALPix map of
+    every variable at every time (``12 * 4**level`` float32 values: 0.75 MiB at
     level 7, 3 MiB at level 8), e.g. about 6 GiB for a month of hourly
     analyses at level 7. For long ranges, write one store per day instead.
     """
@@ -687,6 +696,7 @@ class ERA5Converter:
             pressure_levels=list(self.pressure_levels),
             expvers=expvers,
         )
+        self._result.n_batches = len(self._batches())
         log.info(f"ERA5 prepare done: {n_chunks} chunks, {n_times} timestep(s)")
         return self._result
 
@@ -749,6 +759,62 @@ class ERA5Converter:
             grp["cell_ids"][chunk_sl] = cell_ids
 
         log.debug(f"Chunk {chunk_index + 1}/{self.n_chunks} written.")
+
+    def _batches(self) -> list[tuple[str, str, int | None, slice]]:
+        """The work units of convert_batch(): ``(group, variable, level index
+        or None, time slice)``, one per variable, pressure level and zarr
+        chunk of times, so that no two units write the same zarr chunk."""
+        r = self._result
+        batches: list[tuple[str, str, int | None, slice]] = []
+        for group, variables in (
+            (ENDA_GROUP, r.vars_enda),
+            (OPER_GROUP, r.vars_oper),
+        ):
+            if group not in r.times:
+                continue
+            n = len(r.times[group])
+            step = n if self.time_chunk == "all" else min(self.time_chunk, n)
+            spans = [slice(a, min(a + step, n)) for a in range(0, n, step)]
+            for var in variables:
+                batches += [(group, var, None, span) for span in spans]
+            if group == OPER_GROUP:
+                for var in r.vars_pl:
+                    for k in range(len(r.pressure_levels)):
+                        batches += [(group, var, k, span) for span in spans]
+        return batches
+
+    def convert_batch(self, batch_index: int) -> None:
+        """Project one variable (one pressure level) over one zarr chunk of
+        times to HEALPix, write the whole globe, and free its maps.
+
+        The output cells are in nested order and every spatial chunk holds the
+        children of one cell at ``chunk_level``, so the array index of a cell
+        is its cell id and the map is written as it is.
+        """
+        assert self._result is not None, "call prepare() first"
+        r = self._result
+        group, var, k, span = self._batches()[batch_index]
+        root = zarr.open_group(r.output_path, mode="a")
+        nr = r.nr_enda if group == ENDA_GROUP else r.nr_oper
+        if k is None:
+            ds = r.ds_enda if group == ENDA_GROUP else r.ds_oper
+            cache_group = group
+            target = root[group][var]
+        else:
+            ds = self._pl_level_ds[k]
+            cache_group = f"{OPER_GROUP}/{PL_DIM}/{r.pressure_levels[k]}"
+            target = root[group][f"{var}{PL_SUFFIX}"]
+        times = range(span.start, span.stop)
+        maps = np.stack(
+            [self._full_map(cache_group, var, t, ds, nr, "time") for t in times]
+        )
+        for t in times:
+            self._map_cache.pop((cache_group, var, t), None)
+        if k is None:
+            target[span, :] = maps
+        else:
+            target[span, k, :] = maps
+        log.debug(f"Batch {batch_index + 1}/{r.n_batches} written ({var}).")
 
     def _full_map(
         self,
@@ -910,7 +976,7 @@ class ERA5Converter:
             if group in expvers:
                 # one entry per analysis time: 0001 = ERA5, 0005 = ERA5T
                 grp.attrs["source_expver"] = expvers[group]
-            grp.create_array(
+            cell_ids = grp.create_array(
                 "cell_ids",
                 shape=(self.n_cells,),
                 dtype=np.int64,
@@ -918,6 +984,7 @@ class ERA5Converter:
                 dimension_names=("cells",),
                 attributes=get_cf_cell_id_attrs(self.metadata),
             )
+            cell_ids[:] = np.arange(self.n_cells, dtype=np.int64)
 
             # CF HEALPix grid mapping variable, alongside the DGGS-Zarr convention
             grid_mapping_attrs = get_cf_grid_mapping_attrs(healpix_model, self.metadata)

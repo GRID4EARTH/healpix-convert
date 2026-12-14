@@ -361,3 +361,72 @@ def test_cache_names_follow_the_tables() -> None:
         date="2026-08-12", **_oper_only(pl_variables={"t": ERA5_PL_VARIABLE_META["t"]})
     ).grib_paths()
     assert fewer[PL_SOURCE].name != other[PL_SOURCE].name
+
+
+def _convert_by(tmp_path, date, name, batches, **kwargs):
+    """As _convert, through convert_batch() or convert_group(); returns the
+    converter, the store and the largest number of maps held at once."""
+    converter = ERA5Converter(
+        date=date,
+        time="/".join(f"{h:02d}:00:00" for h in HOURS),
+        local_dir=tmp_path,
+        **kwargs,
+    )
+    paths = converter.grib_paths()
+    _write_grib(
+        paths[OPER_GROUP],
+        date,
+        [_param(v) for v in converter.oper_variables.values()],
+        HOURS,
+    )
+    _write_grib(
+        paths[PL_SOURCE],
+        date,
+        [_param(v) for v in converter.pl_variables.values()],
+        HOURS,
+        levels=LEVELS,
+    )
+    out = str(tmp_path / name)
+    result = converter.prepare(out)
+    held = 0
+    for i in range(result.n_batches if batches else result.n_chunks):
+        (converter.convert_batch if batches else converter.convert_group)(i)
+        held = max(held, len(converter._map_cache))
+    converter.consolidate(out)
+    return converter, out, result, held
+
+
+@pytest.mark.usefixtures("no_psf")
+@pytest.mark.parametrize("time_chunk", [1, 3, "all"])
+def test_batches_write_what_chunks_write(tmp_path, monkeypatch, time_chunk) -> None:
+    # the fake resampling caches its maps as the real one does
+    def full_map(self, group, var, t, ds, nr, t_dim):
+        key = (group, var, t)
+        if key not in self._map_cache:
+            value = ds[var].isel({t_dim: t}).values.ravel()[0]
+            self._map_cache[key] = np.full(N_CELLS, value, dtype=np.float32)
+        return self._map_cache[key]
+
+    monkeypatch.setattr(ERA5Converter, "_full_map", full_map)
+    kwargs = _oper_only(time_chunk=time_chunk)
+    _, by_chunk, _, held_by_chunk = _convert_by(
+        tmp_path, "2026-08-12", "a.zarr", False, **kwargs
+    )
+    _, by_batch, result, held = _convert_by(
+        tmp_path, "2026-08-12", "b.zarr", True, **kwargs
+    )
+
+    n_spans = {1: 4, 3: 2, "all": 1}[time_chunk]
+    n_fields = len(ERA5_ALL_VARIABLE_META) + len(ERA5_PL_VARIABLE_META) * len(LEVELS)
+    assert result.n_batches == n_fields * n_spans
+    assert held == 0  # every map is freed after its batch
+    assert held_by_chunk == n_fields * len(HOURS)  # all kept until the end
+    a = zarr.open_group(by_chunk, mode="r")[OPER_GROUP]
+    b = zarr.open_group(by_batch, mode="r")[OPER_GROUP]
+    for name in [
+        *ERA5_ALL_VARIABLE_META,
+        *(f"{v}_isobaric" for v in ERA5_PL_VARIABLE_META),
+    ]:
+        assert a[name].chunks == b[name].chunks
+        np.testing.assert_array_equal(a[name][:], b[name][:])
+    np.testing.assert_array_equal(a["cell_ids"][:], b["cell_ids"][:])
