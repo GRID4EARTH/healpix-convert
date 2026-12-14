@@ -47,6 +47,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import logging
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -165,6 +166,28 @@ def _grib_expvers(path: Path) -> dict[datetime, str]:
     return {t: "/".join(sorted(v)) for t, v in found.items()}
 
 
+#: ways of fetching the GRIB files (constructor argument ``access``)
+ACCESS_MODES = ("cds", "mars", "auto")
+
+
+def _mars_key_present() -> bool:
+    """Whether an ECMWF web API key is set (environment or ``~/.ecmwfapirc``).
+
+    Only its presence is checked; the key is read by ecmwf-api-client and
+    never by this module."""
+    if os.environ.get("ECMWF_API_KEY"):
+        return True
+    rc = os.environ.get("ECMWF_API_RC_FILE", str(Path.home() / ".ecmwfapirc"))
+    return Path(rc).is_file()
+
+
+def _mars_service():
+    """The MARS service of ecmwf-api-client (direct MARS access)."""
+    from ecmwfapi import ECMWFService
+
+    return ECMWFService("mars")
+
+
 def _software_versions() -> dict[str, str]:
     versions = _package_versions()
     for package in _EXTRA_PROVENANCE_PACKAGES:
@@ -263,6 +286,13 @@ class ERA5Converter:
     root_attributes : attributes added to the root group of the output, e.g.
                  the version of a production; ``stac_discovery`` and
                  ``Conventions`` are written by the converter and refused here.
+    access     : how missing GRIB files are fetched: ``"cds"`` (default, the
+                 CDS dataset reanalysis-era5-complete), ``"mars"`` (direct
+                 MARS access with ecmwf-api-client and an ECMWF key) or
+                 ``"auto"`` (MARS when ecmwf-api-client and a key are present,
+                 the CDS otherwise or when a MARS request fails). The same
+                 request goes to both. The way used is recorded in the STAC
+                 properties (``source_access``); the key never is.
 
     With several times, each group gets a ``time`` coordinate (the enda and oper
     groups may have different times).
@@ -286,7 +316,13 @@ class ERA5Converter:
         pressure_levels: Sequence[int] = (),
         pl_variables: Mapping[str, tuple[str, str, str]] | None = None,
         root_attributes: Mapping[str, Any] | None = None,
+        access: Literal["cds", "mars", "auto"] = "cds",
     ):
+        if access not in ACCESS_MODES:
+            raise ValueError(f"access must be one of {ACCESS_MODES}, got {access!r}")
+        self.access = access
+        #: how each GRIB file was obtained: "cds", "mars" or "local"
+        self.access_used: dict[str, str] = {}
         if time_chunk != "all" and (not isinstance(time_chunk, int) or time_chunk < 1):
             raise ValueError(
                 f"time_chunk must be a positive int or 'all', got {time_chunk!r}"
@@ -380,7 +416,7 @@ class ERA5Converter:
         return f"_v{hashlib.sha1(key.encode()).hexdigest()[:6]}"
 
     def download(self, force: bool = False) -> dict[str, Path]:
-        """Download the GRIB files from the CDS unless they are already there."""
+        """Fetch the GRIB files (see ``access``) unless they are already there."""
         if self.enda_variables and not _enda_times(self.times):
             raise ValueError(
                 f"none of the times {self.times} has an ERA5 EDA analysis "
@@ -388,15 +424,45 @@ class ERA5Converter:
             )
         paths = self.grib_paths()
         missing = [key for key, p in paths.items() if force or not p.exists()]
-        if missing:
-            import cdsapi
-
-            for key in missing:
-                log.info(f"Downloading ERA5 {key} → {paths[key]}")
-                cdsapi.Client(url=CDS_URL).retrieve(
-                    CDS_DATASET, self.requests()[key], str(paths[key])
-                )
+        self.access_used = {key: "local" for key in paths if key not in missing}
+        requests = self.requests()
+        for key in missing:
+            self.access_used[key] = self._fetch(requests[key], paths[key])
         return paths
+
+    def _use_mars(self) -> bool:
+        if self.access == "mars":
+            return True
+        if self.access == "cds":
+            return False
+        try:
+            import ecmwfapi  # noqa: F401
+        except ImportError:
+            log.info("ecmwf-api-client not installed: ERA5 from the CDS")
+            return False
+        if not _mars_key_present():
+            log.info("no ECMWF API key: ERA5 from the CDS")
+            return False
+        return True
+
+    def _fetch(self, request: dict[str, str], path: Path) -> str:
+        """Fetch one GRIB file; return the way used ("mars" or "cds")."""
+        if self._use_mars():
+            log.info(f"Retrieving ERA5 from MARS → {path}")
+            try:
+                _mars_service().execute(request, str(path))
+                return "mars"
+            except Exception as err:
+                if self.access == "mars":
+                    raise
+                # a partial file must not be taken for a cached one
+                path.unlink(missing_ok=True)
+                log.warning(f"MARS request failed ({err}); trying the CDS")
+        import cdsapi
+
+        log.info(f"Downloading ERA5 from the CDS → {path}")
+        cdsapi.Client(url=CDS_URL).retrieve(CDS_DATASET, request, str(path))
+        return "cds"
 
     def requests(self) -> dict[str, dict[str, str]]:
         """The CDS (MARS) request of each GRIB file, as sent by download().
@@ -1005,6 +1071,8 @@ class ERA5Converter:
                 "healpix:ordering": "NESTED",
                 "source_grid": f"Gaussian {'/'.join(grids)}",
                 "source_dataset": CDS_DATASET,
+                # how each GRIB file was obtained: cds, mars or local (cached)
+                "source_access": dict(self.access_used),
                 # the request of each GRIB file and the versions received
                 "source_requests": requests,
                 "source_expver": all_expvers,
