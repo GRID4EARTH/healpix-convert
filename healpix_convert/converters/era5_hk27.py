@@ -81,14 +81,16 @@ def _param_id(param: str) -> int:
 def _spin1_api():
     """``(map2alm_spin, alm2map_spin, curl_div_to_eb)`` of healpix-analyse.
 
-    Planned API (healpix-analyse spin-1 transforms on iso-latitude rings):
-    ``RingSHT.map2alm_spin(u, v) -> (almE, almB)`` and
-    ``RingSHT.alm2map_spin(almE, almB) -> (u, v)``, east and north
-    components, with the convention of ``HEALPixSHT.uv_to_eb``; and
-    ``curl_div_to_eb(alm_vo, alm_d, radius) -> (almE, almB)``.
+    Coded against the API proposed in healpix-analyse issues #156 and #157
+    (not released yet): ``plan.map2alm_spin(u, v) -> (almE, almB)`` and
+    ``plan.alm2map_spin(almE, almB) -> (u, v)`` on a ``RingSHT`` plan, east
+    and north components; ``curl_div_to_eb(alm_curl=, alm_div=, radius=)``.
+    Raises ``NotImplementedError`` while they are missing.
     """
-    from healpix_analyse import RingSHT
-
+    try:
+        from healpix_analyse import RingSHT
+    except ImportError:
+        RingSHT = None
     missing = [n for n in ("map2alm_spin", "alm2map_spin") if not hasattr(RingSHT, n)]
     try:
         from healpix_analyse import curl_div_to_eb
@@ -98,9 +100,24 @@ def _spin1_api():
     if missing:
         raise NotImplementedError(
             "sht_spin1 needs the spin-1 ring transforms of healpix-analyse "
-            f"(missing: {', '.join(missing)}); not released yet"
+            f"(issues #156, #157; missing: {', '.join(missing)})"
         )
-    return RingSHT.map2alm_spin, RingSHT.alm2map_spin, curl_div_to_eb
+    return (
+        lambda plan, u, v: plan.map2alm_spin(u, v),
+        lambda plan, alm_e, alm_b: plan.alm2map_spin(alm_e, alm_b),
+        lambda alm_curl, alm_div, radius: curl_div_to_eb(
+            alm_curl=alm_curl, alm_div=alm_div, radius=radius
+        ),
+    )
+
+
+def _has_vector_psf() -> bool:
+    """``PSFResampler.resample_vector`` (healpix-resample PR #150) present."""
+    try:
+        from healpix_resample import PSFResampler
+    except ImportError:
+        return False
+    return hasattr(PSFResampler, "resample_vector")
 
 
 def _ring_sht():
@@ -215,6 +232,9 @@ class ERA5HK27Source:
         ``"accumulated"`` (tp, slhf, ...; see ``era5_hk27.with_accumulations``)
     wind_from : ``"vo_d"`` (pressure-level wind from the archived vorticity
         and divergence) or ``"grid"`` (u and v on the grid, the fallback)
+    vector_method : ``"sht_spin1"`` (vector harmonic transform, healpix-analyse
+        #156), ``"psf_vector"`` (vector PSF fit, healpix-resample #150, grid
+        sources only) or ``"auto"`` (the first one available)
 
     A parameter missing from a delivered GRIB file is an error (MARS drops
     some parameters from a request without saying so): see :meth:`check`.
@@ -234,6 +254,7 @@ class ERA5HK27Source:
         grid: str = hk.ERA5_GRID,
         forecast_fields: str = hk.ERA5_FORECAST_FIELDS,
         wind_from: str = "vo_d",
+        vector_method: str = "auto",
     ):
         self.day = date_type.fromisoformat(date)
         self.level = int(level)
@@ -253,6 +274,11 @@ class ERA5HK27Source:
                     )
         elif wind_from != "vo_d":
             raise ValueError("wind_from must be 'vo_d' or 'grid'")
+        if vector_method not in ("auto", "sht_spin1", "psf_vector"):
+            raise ValueError(
+                "vector_method must be 'auto', 'sht_spin1' or 'psf_vector'"
+            )
+        self.vector_method = vector_method
         self.forecast_fields = forecast_fields
         self.wind_from = wind_from
         self.table = table
@@ -449,6 +475,7 @@ class ERA5HK27Source:
             "mean_before_resampling": self.mean_before_resampling,
             "forecast_fields": self.forecast_fields,
             "wind_from": self.wind_from,
+            "vector_method": self.vector_method,
         }
 
     def _index(self, name: str) -> _GribIndex:
@@ -605,38 +632,90 @@ class ERA5HK27Source:
         pair, component = var["vector"]
         key = (pair, tau, level_index)
         if key not in self._vector_cache:
-            map2alm_spin, alm2map_spin, curl_div_to_eb = _spin1_api()
-            u_name, v_name = hk.vector_pairs(self.table)[pair]
             times = self._times(tau)
-            if var["vector_source"] == "vo_d":
-                level = self.pressure_levels[level_index]
-                vo_src, d_src = var["sources"]
-                alm_vo = np.stack(
-                    [ecmwf_to_alm(self._read(vo_src, t, level)) for t in times]
+            u_name, v_name = hk.vector_pairs(self.table)[pair]
+            method = self._vector_method(var)
+            diag: dict = {}
+            if method == "psf_vector":
+                u_map, v_map, diag = self._psf_vector(
+                    u_name, v_name, times, tau, level_index
                 )
-                alm_d = np.stack(
-                    [ecmwf_to_alm(self._read(d_src, t, level)) for t in times]
-                )
-                alm_e, alm_b = curl_div_to_eb(alm_vo, alm_d, IFS_RADIUS)
             else:
-                u = np.stack(
-                    [self._source_values(u_name, t, level_index) for t in times]
-                )
-                v = np.stack(
-                    [self._source_values(v_name, t, level_index) for t in times]
-                )
-                alm_e, alm_b = map2alm_spin(self._plan("grid"), u, v)
-            alm_e, alm_b = _mean_if(tau, alm_e), _mean_if(tau, alm_b)
-            u_map, v_map = alm2map_spin(self._plan("healpix"), alm_e, alm_b)
+                map2alm_spin, alm2map_spin, curl_div_to_eb = _spin1_api()
+                if var["vector_source"] == "vo_d":
+                    level = self.pressure_levels[level_index]
+                    vo_src, d_src = var["sources"]
+                    alm_vo = np.stack(
+                        [ecmwf_to_alm(self._read(vo_src, t, level)) for t in times]
+                    )
+                    alm_d = np.stack(
+                        [ecmwf_to_alm(self._read(d_src, t, level)) for t in times]
+                    )
+                    alm_e, alm_b = curl_div_to_eb(alm_vo, alm_d, IFS_RADIUS)
+                else:
+                    u = np.stack(
+                        [self._source_values(u_name, t, level_index) for t in times]
+                    )
+                    v = np.stack(
+                        [self._source_values(v_name, t, level_index) for t in times]
+                    )
+                    alm_e, alm_b = map2alm_spin(self._plan("grid"), u, v)
+                alm_e, alm_b = _mean_if(tau, alm_e), _mean_if(tau, alm_b)
+                u_map, v_map = alm2map_spin(self._plan("healpix"), alm_e, alm_b)
             self._vector_cache[key] = {
                 "u": np.asarray(u_map, dtype=np.float32),
                 "v": np.asarray(v_map, dtype=np.float32),
+                "diag": diag,
             }
         maps = self._vector_cache[key]
         out = maps.pop(component)
-        if not maps:
+        diag = maps["diag"]
+        if set(maps) == {"diag"}:
             del self._vector_cache[key]
-        return out, {}
+        return out, diag
+
+    def _vector_method(self, var: dict) -> str:
+        """``sht_spin1`` or ``psf_vector`` for this vector variable."""
+        if self.vector_method != "auto":
+            method = self.vector_method
+        else:
+            try:
+                _spin1_api()
+                method = "sht_spin1"
+            except NotImplementedError:
+                method = "psf_vector" if _has_vector_psf() else "sht_spin1"
+        if method == "psf_vector" and var["vector_source"] is not None:
+            raise NotImplementedError(
+                "psf_vector needs u and v on the grid: use wind_from='grid'"
+            )
+        if method == "psf_vector" and not _has_vector_psf():
+            raise NotImplementedError(
+                "psf_vector needs PSFResampler.resample_vector (healpix-resample #150)"
+            )
+        return method
+
+    def _psf_vector(self, u_name, v_name, times, tau, level_index):
+        """Vector PSF fit of (u, v) on the grid; daily mean as for scalars."""
+        u = np.stack([self._source_values(u_name, t, level_index) for t in times])
+        v = np.stack([self._source_values(v_name, t, level_index) for t in times])
+        if tau == TAU_D and self.mean_before_resampling:
+            u, v = np.nanmean(u, 0, keepdims=True), np.nanmean(v, 0, keepdims=True)
+        self._psf(u[:1], {"clip": None, "method": "psf"})  # builds the plan
+        res = self._plans["psf"].resample_vector(u, v, lam=PSF_LAM)
+        maps = []
+        for comp in (res.u, res.v):
+            out = np.full((u.shape[0], self.n_cells), np.nan, dtype=np.float32)
+            out[:, np.asarray(res.cell_ids)] = np.asarray(comp, dtype=np.float32)
+            if tau == TAU_D and not self.mean_before_resampling:
+                out = np.nanmean(out, 0, keepdims=True)
+            maps.append(out)
+        diag = {
+            "cg_niters": (
+                None if res.cg_niters is None else np.asarray(res.cg_niters).tolist()
+            ),
+            "n_speed_above_input": np.asarray(res.n_speed_above_input).tolist(),
+        }
+        return maps[0], maps[1], diag
 
     def _times(self, tau: str) -> list[datetime]:
         return self.hours

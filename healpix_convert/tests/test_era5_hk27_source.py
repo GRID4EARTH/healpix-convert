@@ -41,6 +41,11 @@ def _tas(lon, lat, hour):
     return 280.0 + hour + 10.0 * np.sin(lat) + 5.0 * np.cos(lat) * np.cos(lon)
 
 
+def _wind(lon, lat):
+    """A band-limited component (degree 1 in geodetic coordinates)."""
+    return 5.0 * np.cos(np.radians(lat)) * np.cos(np.radians(lon))
+
+
 def _set(gid, **keys):
     for key, value in keys.items():
         if isinstance(value, str):
@@ -91,8 +96,8 @@ def _write(src):
             _grid_message(f, 167, t, lambda lon, lat, t=t: _tas(lon, lat, t.hour))
             _grid_message(f, 168, t, lambda lon, lat: np.full(lon.size, 283.15))
             _grid_message(f, 134, t, lambda lon, lat: np.full(lon.size, 1e5))
-            for wind in (165, 166):  # 10 m wind, read only by the spin-1 route
-                _grid_message(f, wind, t, lambda lon, lat: np.zeros(lon.size))
+            for wind, scale in ((165, 1.0), (166, -2.0)):  # 10 m wind
+                _grid_message(f, wind, t, lambda lon, lat, s=scale: s * _wind(lon, lat))
     for hour in (6, 18):
         with open(paths[f"sfc_fc_{hour:02d}"], "wb") as f:
             for t in HOURS:
@@ -231,13 +236,89 @@ def test_formula(src4) -> None:
     np.testing.assert_allclose(values[np.isfinite(values)], 0.00763, rtol=1e-2)
 
 
-def test_vectors_wait_for_healpix_analyse(src) -> None:
-    from healpix_analyse import RingSHT
-
-    if hasattr(RingSHT, "alm2map_spin"):
+def test_vectors_wait_for_healpix_analyse(src, monkeypatch) -> None:
+    monkeypatch.setattr(source_module, "_has_vector_psf", lambda: False)
+    try:
+        source_module._spin1_api()
+    except NotImplementedError:
+        pass
+    else:
         pytest.skip("spin-1 ring transforms are available")
     with pytest.raises(NotImplementedError, match="spin-1 ring transforms"):
         src.field("uas", "PT1H")
+
+
+def _scalar_spin1_stand_in():
+    """Stand-in for the healpix-analyse spin-1 API (issues #156, #157): each
+    component through the scalar transform. Checks the plumbing only."""
+
+    def map2alm_spin(plan, u, v):
+        return plan.map2alm(u), plan.map2alm(v)
+
+    def alm2map_spin(plan, alm_e, alm_b):
+        return plan.alm2map(alm_e), plan.alm2map(alm_b)
+
+    def curl_div_to_eb(alm_curl, alm_div, radius):
+        return alm_curl, alm_div
+
+    return map2alm_spin, alm2map_spin, curl_div_to_eb
+
+
+@needs_ring_sht
+def test_vector_plumbing_with_a_stand_in(src, monkeypatch) -> None:
+    import healpix_geo
+
+    monkeypatch.setattr(source_module, "_spin1_api", _scalar_spin1_stand_in)
+    lon, lat = healpix_geo.nested.healpix_to_lonlat(
+        np.arange(12 * 4**LEVEL), LEVEL, ellipsoid="WGS84"
+    )
+    u, _ = src.field("uas", "PT1H")
+    v, _ = src.field("vas", "PT1H")
+    assert src._vector_cache == {}  # freed once both components are read
+    np.testing.assert_allclose(u[5], _wind(lon, lat), atol=1e-3)
+    np.testing.assert_allclose(v[5], -2 * _wind(lon, lat), atol=1e-3)
+    daily, _ = src.field("uas", "P1D")
+    np.testing.assert_allclose(daily[0], _wind(lon, lat), atol=1e-3)
+
+
+def test_vector_psf_with_a_stand_in(src4, monkeypatch) -> None:
+    """Without spin-1, ``auto`` takes the vector PSF fit (healpix-resample
+    #150), stood in here by two scalar fits."""
+    from types import SimpleNamespace
+
+    from healpix_resample import PSFResampler
+
+    def resample_vector(self, u, v, **kw):
+        ru = self.resample(u, return_info=True, **kw)
+        rv = self.resample(v, return_info=True, **kw)
+        return SimpleNamespace(
+            u=ru.cell_data,
+            v=rv.cell_data,
+            cell_ids=ru.cell_ids,
+            cg_niters=ru.cg_niters,
+            n_speed_above_input=np.zeros(np.shape(u)[0], dtype=int),
+        )
+
+    monkeypatch.setattr(
+        source_module,
+        "_spin1_api",
+        lambda: (_ for _ in ()).throw(NotImplementedError("no spin-1")),
+    )
+    monkeypatch.setattr(PSFResampler, "resample_vector", resample_vector, raising=False)
+    u, diag = src4.field("uas", "PT1H")
+    v, _ = src4.field("vas", "PT1H")
+    assert u.shape == (24, 12 * 4**4)
+    assert diag["n_speed_above_input"] == [0] * 24
+    np.testing.assert_allclose(v, -2 * u, rtol=1e-4, atol=1e-4)
+    assert np.nanmax(np.abs(u)) == pytest.approx(5.0, rel=0.05)
+
+
+def test_vector_psf_refuses_coefficient_sources(tmp_path) -> None:
+    src = ERA5HK27Source(
+        DATE, variables=["ua"], local_dir=tmp_path, vector_method="psf_vector"
+    )
+    with pytest.raises(NotImplementedError, match="wind_from='grid'"):
+        src._vector_method(src.table["ua"])
 
 
 @pytest.mark.parametrize(
