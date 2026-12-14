@@ -145,6 +145,9 @@ def _src(
         "levtype": levtype,
         "type": type,
         "repr": repr,
+        # accumulated fields: value per second = scale * hourly accumulation
+        "accumulated": False,
+        "scale": 1.0,
     }
 
 
@@ -159,6 +162,7 @@ def _var(
     clip: tuple[float | None, float | None] | None = None,
     vector: tuple[str, str] | None = None,
     vector_source: str | None = None,
+    fallback_sources: tuple[dict, ...] | None = None,
     levels: str | None = None,
     tau_i: bool = False,
     tau_m: bool = True,
@@ -176,6 +180,9 @@ def _var(
         "clip": clip,
         "vector": vector,
         "vector_source": vector_source,
+        # grid-point sources used instead of vector_source when the archived
+        # coefficients cannot be used (vectors: one component each)
+        "fallback_sources": fallback_sources,
         "levels": levels,
         "tau_i": tau_i,
         "tau_m": tau_m,
@@ -586,7 +593,9 @@ HK27_2D_VARIABLES: dict[str, dict[str, Any]] = {
         method="psf",
         clip=_FRACTION,
         status="approximate",
-        note="ERA5 diagnostic: full cover at 10 cm of snow depth; masked over sea",
+        note="ERA5 diagnostic: full cover at 10 cm of snow depth; masked over sea. "
+        "Snow cover (260038) is not served for ERA5 by MARS (dropped from the "
+        "request without error), so it is derived",
     ),
     "hydro_transpiration_box": _missing(
         "transpiration (by plants)",
@@ -661,7 +670,9 @@ HK27_3D_VARIABLES: dict[str, dict[str, Any]] = {
         method="sht_spin1",
         vector=("wind", "u"),
         vector_source="vo_d",
+        fallback_sources=(_pl("131.128", "u"),),
         levels="pressure",
+        note="from the archived vorticity and divergence; fallback: u on the grid",
     ),
     "va": _var(
         "meridional wind",
@@ -671,7 +682,9 @@ HK27_3D_VARIABLES: dict[str, dict[str, Any]] = {
         method="sht_spin1",
         vector=("wind", "v"),
         vector_source="vo_d",
+        fallback_sources=(_pl("132.128", "v"),),
         levels="pressure",
+        note="from the archived vorticity and divergence; fallback: v on the grid",
     ),
     "w": _var(
         "vertical windspeed",
@@ -692,6 +705,16 @@ HK27_3D_VARIABLES: dict[str, dict[str, Any]] = {
         method="psf",
         clip=_NONNEG,
         levels="pressure",
+    ),
+    "cl": _var(
+        "cloud area fraction in atmosphere layer",
+        "1",
+        "atmosphere",
+        sources=(_pl("248.128", "cc"),),
+        method="psf",
+        clip=_FRACTION,
+        levels="pressure",
+        note="not in the HK27 request table; asked in the needs note of 2026-12-14",
     ),
     "rho": _var(
         "air density",
@@ -842,6 +865,62 @@ HK27_VARIABLES: dict[str, dict[str, Any]] = {**HK27_2D_VARIABLES, **HK27_3D_VARI
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+# ── Forecast fields: mean rates or accumulations ──────────────────────────────
+#: ``"mean_rate"``: the table's 235xxx parameters (hourly mean rates);
+#: ``"accumulated"``: their accumulated equivalents (see with_accumulations).
+#: Mean rates are kept until a real request shows whether MARS serves them for
+#: ERA5 ``type=fc``; the retrieval test of 2026-12-14 used accumulations.
+ERA5_FORECAST_FIELDS = "mean_rate"
+_PER_HOUR = 1.0 / 3600.0
+_M_PER_HOUR = 1000.0 / 3600.0  # m of water per hour to kg m-2 s-1
+#: mean-rate param → (accumulated param, short name, scale to the mean rate)
+ACCUMULATED_EQUIVALENTS: dict[str, tuple[str, str, float]] = {
+    "235055": ("228.128", "tp", _M_PER_HOUR),
+    "235029": ("142.128", "lsp", _M_PER_HOUR),
+    "235034": ("147.128", "slhf", _PER_HOUR),
+    "235033": ("146.128", "sshf", _PER_HOUR),
+    "235043": ("182.128", "e", _M_PER_HOUR),
+    "235036": ("175.128", "strd", _PER_HOUR),
+    "235038": ("177.128", "str", _PER_HOUR),
+    "235040": ("179.128", "ttr", _PER_HOUR),
+    "235053": ("212.128", "tisr", _PER_HOUR),
+    "235035": ("169.128", "ssrd", _PER_HOUR),
+    "235037": ("176.128", "ssr", _PER_HOUR),
+    "235039": ("178.128", "tsr", _PER_HOUR),
+    "235041": ("180.128", "ewss", _PER_HOUR),
+    "235042": ("181.128", "nsss", _PER_HOUR),
+    "235020": ("8.128", "sro", _M_PER_HOUR),
+    "235021": ("9.128", "ssro", _M_PER_HOUR),
+}
+
+
+def with_accumulations(table: dict[str, dict] | None = None) -> dict[str, dict]:
+    """A copy of the table whose forecast sources are the accumulated
+    parameters instead of the mean rates.
+
+    Each source keeps its ``name``, so the formulas are unchanged; its
+    ``scale`` turns the accumulation over the hour ending at the validity time
+    into the mean rate (J m-2 to W m-2, m of water to kg m-2 s-1). The reader
+    takes the difference of two steps when the archive accumulates from the
+    start of the forecast.
+    """
+    import copy
+
+    table = copy.deepcopy(HK27_VARIABLES if table is None else table)
+    for var in table.values():
+        sources = []
+        for src in var["sources"]:
+            if src["type"] == "fc" and src["param"] in ACCUMULATED_EQUIVALENTS:
+                param, short, scale = ACCUMULATED_EQUIVALENTS[src["param"]]
+                src = {
+                    **src, "param": param, "short_name": short,
+                    "accumulated": True, "scale": scale,
+                }  # fmt: skip
+            sources.append(src)
+        var["sources"] = tuple(sources)
+    return table
+
+
 def available(table: dict[str, dict] | None = None) -> dict[str, dict]:
     """The variables ERA5 can provide."""
     table = HK27_VARIABLES if table is None else table
@@ -941,6 +1020,11 @@ def validate(table: dict[str, dict] | None = None) -> None:
             raise bad("no source")
         if var["source"] not in SOURCES:
             raise bad(f"unknown source {var['source']!r}")
+        if var["fallback_sources"] is not None:
+            if var["vector_source"] is None:
+                raise bad("fallback_sources without vector_source")
+            if any(src["repr"] != "gg" for src in var["fallback_sources"]):
+                raise bad("fallback sources must be grid fields")
         if var["vector_source"] is not None:
             if var["vector_source"] not in VECTOR_SOURCES:
                 raise bad(f"unknown vector_source {var['vector_source']!r}")
