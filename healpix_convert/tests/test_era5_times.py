@@ -67,7 +67,7 @@ def _param(meta_entry) -> int:
 @pytest.fixture
 def no_psf(monkeypatch):
     """Replace the PSF resampling by a map of the first source value."""
-    monkeypatch.setattr(era5, "_get_resampler", lambda lon, lat: None)
+    monkeypatch.setattr(era5, "_get_resampler", lambda lon, lat, *args: None)
 
     def full_map(self, group, var, t, ds, nr, t_dim):
         value = ds[var].isel({t_dim: t}).values.ravel()[0]
@@ -204,3 +204,90 @@ def test_masked_resampler_cached_per_mask(monkeypatch) -> None:
     assert a is b  # same mask, shared
     assert c is not a  # the mask changed
     assert built == [7, 5]
+
+
+def test_resampler_cache_keyed_on_coordinates(monkeypatch) -> None:
+    built = []
+
+    class FakePSF:
+        def __init__(self, lon_deg, lat_deg, level, threshold, verbose):
+            built.append((lon_deg[0], level, threshold))
+
+    monkeypatch.setattr(era5, "PSFResampler", FakePSF)
+    monkeypatch.setattr(era5, "_resampler_cache", {})
+    lon, lat = np.arange(4.0), np.zeros(4)
+    a = era5._get_resampler(lon, lat)
+    assert era5._get_resampler(lon.copy(), lat.copy()) is a  # same points
+    assert era5._get_resampler(lon + 1.0, lat) is not a  # other points
+    assert era5._get_resampler(lon, lat, level=6) is not a
+    assert era5._get_resampler(lon, lat, threshold=0.1) is not a
+    assert len(built) == 4
+
+
+def test_one_eda_member_requested_and_named() -> None:
+    default = ERA5Converter(date="2026-08-12")
+    assert default.requests()[ENDA_GROUP]["number"] == "0"
+    assert default.requests()[ENDA_GROUP]["grid"] == "N160"
+    other = ERA5Converter(date="2026-08-12", numbers=[3])
+    assert other.requests()[ENDA_GROUP]["number"] == "3"
+    assert other.grib_paths()[ENDA_GROUP] != default.grib_paths()[ENDA_GROUP]
+    with pytest.raises(ValueError, match="one EDA member"):
+        ERA5Converter(date="2026-08-12", numbers=[0, 1])
+
+
+@pytest.mark.usefixtures("no_psf")
+def test_member_asked_for_is_written(tmp_path) -> None:
+    # the GRIB holds members 0-9 (as an old cache file would): member 3 is kept
+    out, _ = _convert(tmp_path, numbers=[3])
+    t2m = zarr.open_group(out, mode="r")[ENDA_GROUP]["t2m"][:]
+    np.testing.assert_array_equal(t2m, _value(167, 0, 3))
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"level": -1}, "level must be"),
+        ({"level": 7.0}, "level must be"),
+        ({"chunk_level": True}, "chunk_level must be"),
+        ({"level": 3, "chunk_level": 4}, "must not exceed"),
+    ],
+)
+def test_levels_checked(kwargs, match) -> None:
+    with pytest.raises(ValueError, match=match):
+        ERA5Converter(date="2026-08-12", **kwargs)
+
+
+def test_default_levels_unchanged() -> None:
+    converter = ERA5Converter(date="2026-08-12")
+    assert (converter.level, converter.chunk_level) == (7, 2)
+    assert (converter.n_cells, converter.n_chunks, converter.chunk_size) == (
+        N_CELLS,
+        192,
+        1024,
+    )
+
+
+@pytest.mark.usefixtures("no_psf")
+def test_level_8(tmp_path, monkeypatch) -> None:
+    # the fake resampling must give a map of the converter's own size
+    def full_map(self, group, var, t, ds, nr, t_dim):
+        value = ds[var].isel({t_dim: t}).values.ravel()[0]
+        return np.full(self.n_cells, value, dtype=np.float32)
+
+    monkeypatch.setattr(ERA5Converter, "_full_map", full_map)
+    out, result = _convert(tmp_path, level=8, chunk_level=1)
+
+    n_cells = 12 * 4**8
+    assert result.n_chunks == 48
+    root = zarr.open_group(out, mode="r")
+    for group in (ENDA_GROUP, OPER_GROUP):
+        cell_ids = root[group]["cell_ids"][:]
+        np.testing.assert_array_equal(cell_ids, np.arange(n_cells))
+        assert root[group]["cell_ids"].chunks == (4**7,)
+    t2m = root[ENDA_GROUP]["t2m"]
+    assert t2m.shape == (1, n_cells) and t2m.chunks == (1, 4**7)
+    np.testing.assert_array_equal(t2m[:], _value(167, 0, 0))
+    props = root.attrs["stac_discovery"]["properties"]
+    assert props["healpix:level"] == 8
+    assert props["resampling:parameters"]["chunk_level"] == 1
+    assert "level 8 (~25 km/pixel)" in props["description"]
