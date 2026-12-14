@@ -3,7 +3,7 @@ healpix_convert/converters/era5.py
 ======================================
 ERA5 legacy converter.
 
-Downloads ERA5 from CDS via two MARS requests (enda N256 + oper N320),
+Downloads ERA5 from CDS via two MARS requests (enda N160 + oper N320),
 projects onto HEALPix level 7 using PSFResampler, and writes an
 EOPF-compliant zarr.
 
@@ -175,13 +175,29 @@ def _software_versions() -> dict[str, str]:
     return versions
 
 
+def _grid_key(lon: np.ndarray, lat: np.ndarray) -> str:
+    """Digest of the source coordinates: two grids get the same resampler only
+    if their points are the same, in the same order."""
+    digest = hashlib.sha1()
+    for a in (lon, lat):
+        a = np.ascontiguousarray(a, dtype=np.float64)
+        digest.update(str(a.shape).encode())
+        digest.update(a.tobytes())
+    return digest.hexdigest()
+
+
 def _get_resampler(
     lon: np.ndarray,
     lat: np.ndarray,
     level: int = _CHILD_LEVEL,
     threshold: float = _PSF_THRESHOLD,
 ) -> PSFResampler:
-    key = (id(lon), level)
+    """The PSFResampler of a source grid, built once per process.
+
+    Keyed on the coordinates themselves (not on the identity of the arrays,
+    which Python reuses once an array is freed), the level and the threshold.
+    """
+    key = (_grid_key(lon, lat), level, threshold)
     if key not in _resampler_cache:
         log.info(f"Building PSFResampler level={level} on {len(lon):,} pts...")
         _resampler_cache[key] = PSFResampler(
@@ -241,7 +257,8 @@ class ERA5Converter:
                  has analyses every 3 hours only: it gets the times among these
                  that fall on 00, 03, ..., 21 UTC.
     step       : MARS step (default "0")
-    numbers    : ensemble member numbers (default 0-9); the first one is written
+    numbers    : the EDA member to request and write, as a one-element list
+                 (default ``[0]``). Several members are refused: one is written.
     local_dir  : directory for local GRIB cache (see :py:meth:`grib_paths`)
     metadata   : conventions followed by the output dataset
                  (default: all of them, see :py:class:`MetadataSettings`)
@@ -334,7 +351,13 @@ class ERA5Converter:
             raise ValueError(f"no time in {time!r}")
         self.time_chunk = time_chunk
         self.step = step
-        self.numbers = numbers if numbers is not None else DEFAULT_NUMBERS
+        self.numbers = [
+            int(n) for n in (numbers if numbers is not None else DEFAULT_NUMBERS)
+        ]
+        if len(self.numbers) != 1:
+            raise ValueError(
+                f"numbers must name one EDA member (one is written), got {numbers!r}"
+            )
         self.local_dir = Path(local_dir)
         self.metadata = metadata if metadata is not None else MetadataSettings()
         self._result: ERA5PrepareResult | None = None
@@ -352,9 +375,9 @@ class ERA5Converter:
         if self.enda_variables:
             enda_times = _enda_times(self.times) or self.times
             tag = self._table_tag(self.enda_variables, ERA5_ENDA_VARIABLE_META)
-            paths[ENDA_GROUP] = (
-                self.local_dir
-                / f"era5_enda_{_cache_tag(self.date, enda_times)}{tag}_{ERA5_ENDA_GRID}.grib"
+            paths[ENDA_GROUP] = self.local_dir / (
+                f"era5_enda_{_cache_tag(self.date, enda_times)}{tag}"
+                f"_m{self.numbers[0]}_{ERA5_ENDA_GRID}.grib"
             )
         if self.oper_variables:
             tag = self._table_tag(self.oper_variables, ERA5_OPER_VARIABLE_META)
@@ -469,7 +492,15 @@ class ERA5Converter:
                 }
             )
             if "number" in ds.dims:
-                ds = ds.isel(number=0)
+                # the member asked for, even if the file holds others
+                ds = ds.sel(number=self.numbers[0])
+            elif "number" in ds.coords and group == ENDA_GROUP:
+                found = int(ds["number"].values)
+                if found != self.numbers[0]:
+                    raise ValueError(
+                        f"{path.name} holds EDA member {found}, "
+                        f"not {self.numbers[0]}"
+                    )
             if "time" not in ds.dims:
                 ds = ds.expand_dims("time")
             if group == PL_SOURCE:
