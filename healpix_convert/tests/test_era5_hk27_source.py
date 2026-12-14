@@ -91,6 +91,8 @@ def _write(src):
             _grid_message(f, 167, t, lambda lon, lat, t=t: _tas(lon, lat, t.hour))
             _grid_message(f, 168, t, lambda lon, lat: np.full(lon.size, 283.15))
             _grid_message(f, 134, t, lambda lon, lat: np.full(lon.size, 1e5))
+            for wind in (165, 166):  # 10 m wind, read only by the spin-1 route
+                _grid_message(f, wind, t, lambda lon, lat: np.zeros(lon.size))
     for hour in (6, 18):
         with open(paths[f"sfc_fc_{hour:02d}"], "wb") as f:
             for t in HOURS:
@@ -254,3 +256,74 @@ def test_field_arguments_checked(src, args, match) -> None:
 def test_unavailable_refused(tmp_path) -> None:
     with pytest.raises(ValueError, match="not available"):
         ERA5HK27Source(DATE, variables=["ssh"], local_dir=tmp_path)
+
+
+def _write_fc(src, param, rate, from_start):
+    """Accumulations over the hour ending at the validity time (from_start
+    False) or since the start of the forecast (True), for every step 1-12."""
+    for hour in (6, 18):
+        with open(src.grib_paths()[f"sfc_fc_{hour:02d}"], "wb") as f:
+            for request in [r for r in src.requests().values() if r["type"] == "fc"]:
+                if request["time"][:2] != f"{hour:02d}":
+                    continue
+                for day in request["date"].split("/"):
+                    base = datetime.fromisoformat(day).replace(hour=hour, tzinfo=UTC)
+                    for step in range(1, 13):
+                        start = 0 if from_start else step - 1
+                        gid = eccodes.codes_grib_new_from_samples(
+                            "reduced_gg_pl_32_grib2"
+                        )
+                        _set(gid, paramId=param)
+                        _set(
+                            gid,
+                            dataDate=int(f"{base:%Y%m%d}"),
+                            dataTime=hour * 100,
+                            stepType="accum",
+                            startStep=start,
+                            endStep=step,
+                        )
+                        n = eccodes.codes_get_size(gid, "values")
+                        hours = step - start
+                        eccodes.codes_set_values(gid, np.full(n, rate * 3600 * hours))
+                        eccodes.codes_write(gid, f)
+                        eccodes.codes_release(gid)
+
+
+@pytest.mark.parametrize("from_start", [False, True])
+def test_accumulated_forecast_fields(tmp_path, from_start) -> None:
+    src = ERA5HK27Source(
+        DATE,
+        level=4,
+        variables=["hfls"],
+        local_dir=tmp_path,
+        access="cds",
+        lmax=47,
+        forecast_fields="accumulated",
+    )
+    assert {r["param"] for r in src.requests().values()} == {"147.128"}
+    _write_fc(src, 147, -80.0, from_start)  # J m-2 per second, downward
+    src.download()  # local files, checked
+    values, _ = src.field("hfls", "PT1H")
+    np.testing.assert_allclose(values[np.isfinite(values)], 80.0, rtol=1e-3)
+
+
+def test_missing_parameter_is_an_error(tmp_path) -> None:
+    src = _make(tmp_path)
+    paths = src.grib_paths()
+    with open(paths["sfc_an"], "wb") as f:  # rewritten without 2d (168)
+        for t in HOURS:
+            _grid_message(f, 167, t, lambda lon, lat, t=t: _tas(lon, lat, t.hour))
+            _grid_message(f, 134, t, lambda lon, lat: np.full(lon.size, 1e5))
+    with pytest.raises(ValueError, match=r"paramId \[165, 166, 168\]"):
+        src.download()
+
+
+def test_wind_from_the_grid(tmp_path) -> None:
+    src = ERA5HK27Source(
+        DATE, variables=["ua", "va"], local_dir=tmp_path, wind_from="grid"
+    )
+    requests = src.requests()
+    assert "pl_an_sh" not in requests
+    assert requests["pl_an_gg"]["param"] == "131.128/132.128"
+    default = ERA5HK27Source(DATE, variables=["ua", "va"], local_dir=tmp_path)
+    assert default.requests()["pl_an_sh"]["param"] == "138.128/155.128"
