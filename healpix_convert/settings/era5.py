@@ -1,11 +1,11 @@
 """
 ERA5 default conversion settings.
 
-ERA5 reanalysis surface fields on native Gaussian grids (N256 / N320)
+ERA5 reanalysis surface fields on native Gaussian grids (N160 / N320)
 projected to HEALPix level 7 (~50 km/pixel) using PSF resampling.
 
 MARS strategy: two separate requests to handle variable availability:
-  ① stream=enda / type=an / N256 – ensemble surface fields
+  ① stream=enda / type=an / N160 – one member of the ensemble, surface fields
   ② stream=oper / type=an / N320 – additional deterministic fields
 
 Output group layout (matches the framework's measurements structure):
@@ -64,7 +64,7 @@ ERA5_PL_VARIABLE_META: dict[str, tuple[str, str, str]] = {
 # ── ConvertSettings dict ──────────────────────────────────────────────────────
 ERA5_CONVERT_SETTINGS: dict = {
     "group_settings": {
-        # ── Ensemble surface fields (N256) – PSF resampling ──────────────────
+        # ── Ensemble surface fields (N160) – PSF resampling ──────────────────
         "measurements/enda": {
             "healpix": _HEALPIX_L7_WGS84,
             "chunk": {
@@ -98,6 +98,9 @@ ERA5_CONVERT_SETTINGS: dict = {
 # ── CDS API constants ─────────────────────────────────────────────────────────
 CDS_URL = "https://cds.climate.copernicus.eu/api"
 CDS_DATASET = "reanalysis-era5-complete"
-ERA5_ENDA_GRID = "N256"
+#: native grids: the EDA runs at TL319 (reduced Gaussian N160), the HRES at
+#: TL639 (N320); asking MARS for another grid interpolates before our resampling
+ERA5_ENDA_GRID = "N160"
 ERA5_OPER_GRID = "N320"
-DEFAULT_NUMBERS = list(range(10))  # ensemble members 0-9
+#: the EDA member written (one member is requested, one is written)
+DEFAULT_NUMBERS = [0]
