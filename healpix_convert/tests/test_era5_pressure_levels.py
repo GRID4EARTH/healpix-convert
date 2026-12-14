@@ -86,7 +86,7 @@ def _write_grib(path, date, params, hours, levels=None, nan_at=None):
 @pytest.fixture
 def no_psf(monkeypatch):
     """Replace the PSF resampling by a map of the first source value."""
-    monkeypatch.setattr(era5, "_get_resampler", lambda lon, lat: None)
+    monkeypatch.setattr(era5, "_get_resampler", lambda lon, lat, *args: None)
 
     def full_map(self, group, var, t, ds, nr, t_dim):
         value = ds[var].isel({t_dim: t}).values.ravel()[0]
@@ -300,7 +300,7 @@ class _MeanPSF:
 def test_real_full_map_levels_and_masks(tmp_path, monkeypatch) -> None:
     """_full_map itself runs: the cache key must keep the levels apart, and a
     level with missing values goes through the masked resampler."""
-    monkeypatch.setattr(era5, "_get_resampler", lambda lon, lat: _MeanPSF())
+    monkeypatch.setattr(era5, "_get_resampler", lambda lon, lat, *args: _MeanPSF())
     monkeypatch.setattr(era5, "PSFResampler", _MeanPSF)
     param_r = _param(ERA5_PL_VARIABLE_META["r"])
     _, out, _ = _convert(tmp_path, "2026-08-12", nan_at=(param_r, 700), **_oper_only())
