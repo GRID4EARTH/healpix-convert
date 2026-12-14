@@ -152,3 +152,49 @@ def test_validate_refuses_half_a_vector():
     del table["vas"]
     with pytest.raises(ValueError, match="needs both u and v"):
         hk.validate(table)
+
+
+def test_cloud_fraction_on_pressure_levels():
+    cl = hk.HK27_VARIABLES["cl"]
+    assert cl["sources"][0]["param"] == "248.128"
+    assert cl["method"] == "psf" and cl["clip"] == (0.0, 1.0)
+    assert cl["levels"] == "pressure"
+
+
+def test_snow_fraction_is_derived():
+    snow = hk.HK27_VARIABLES["hydro_fract_snow_box"]
+    assert "260038" not in [src["param"] for src in snow["sources"]]
+    assert snow["formula"] is not None
+
+
+def test_wind_fallback_on_the_grid():
+    for name, param in (("ua", "131.128"), ("va", "132.128")):
+        fallback = hk.HK27_VARIABLES[name]["fallback_sources"]
+        assert [src["param"] for src in fallback] == [param]
+        assert fallback[0]["repr"] == "gg"
+
+
+def test_accumulated_equivalents():
+    table = hk.with_accumulations()
+    hk.validate(table)
+    forecast = [
+        src
+        for var in hk.available(table).values()
+        for src in var["sources"]
+        if src["type"] == "fc"
+    ]
+    assert forecast and all(src["accumulated"] for src in forecast)
+    params = {src["param"] for src in forecast}
+    # the 16 accumulated parameters of the retrieval test of 2026-12-14
+    assert params == {
+        "228.128", "142.128", "147.128", "146.128", "182.128", "175.128",
+        "177.128", "179.128", "212.128", "169.128", "176.128", "178.128",
+        "180.128", "181.128", "8.128", "9.128",
+    }  # fmt: skip
+    pr = table["pr"]["sources"][0]
+    assert pr["name"] == "avg_tprate"  # formulas keep working
+    assert pr["scale"] == pytest.approx(1000 / 3600)
+    assert table["hfls"]["sources"][0]["scale"] == pytest.approx(1 / 3600)
+    # the module table is not changed
+    assert hk.HK27_VARIABLES["pr"]["sources"][0]["param"] == "235055"
+    assert hk.ERA5_FORECAST_FIELDS == "mean_rate"
