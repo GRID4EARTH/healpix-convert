@@ -47,6 +47,7 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import logging
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -87,12 +88,17 @@ from healpix_convert.settings.era5 import (
 
 log = logging.getLogger(__name__)
 
-# ── HEALPix constants ─────────────────────────────────────────────────────────
+# ── HEALPix defaults (constructor arguments ``level`` and ``chunk_level``) ───
 _CHILD_LEVEL = 7
 _CHUNK_LEVEL = 2
-_N_CHILD = 12 * 4**_CHILD_LEVEL  # 196,608
-_N_PARENT = 12 * 4**_CHUNK_LEVEL  # 192
-_CHUNK_SIZE = 4 ** (_CHILD_LEVEL - _CHUNK_LEVEL)  # 1,024
+
+
+def _cell_size_km(level: int) -> int:
+    """Side of a HEALPix cell, km, rounded to 5 km (for descriptions only;
+    50 at level 7, 25 at level 8). Below 20 km, rounded to 1 km."""
+    side = math.sqrt(4 * math.pi * 6371.0**2 / (12 * 4**level))
+    return 5 * round(side / 5) if side >= 20 else max(1, round(side))
+
 
 _resampler_cache: dict = {}
 
@@ -280,13 +286,19 @@ class ERA5Converter:
     root_attributes : attributes added to the root group of the output, e.g.
                  the version of a production; ``stac_discovery`` and
                  ``Conventions`` are written by the converter and refused here.
+    level      : HEALPix refinement level of the output (default 7, about
+                 50 km; the HK27 request asks for 8 or finer).
+    chunk_level : refinement level of the zarr chunks: one chunk holds the
+                 cells of one cell at this level (default 2, 192 chunks of
+                 1024 cells at level 7). Between 0 and ``level``.
 
     With several times, each group gets a ``time`` coordinate (the enda and oper
     groups may have different times).
 
     Memory: each process converting chunks keeps the full HEALPix map of every
-    variable at every time (0.75 MiB each), e.g. about 6 GiB for a month of
-    hourly analyses. For long ranges, write one store per day instead.
+    variable at every time (``12 * 4**level`` float32 values: 0.75 MiB at
+    level 7, 3 MiB at level 8), e.g. about 6 GiB for a month of hourly
+    analyses at level 7. For long ranges, write one store per day instead.
     """
 
     def __init__(
@@ -303,7 +315,18 @@ class ERA5Converter:
         pressure_levels: Sequence[int] = (),
         pl_variables: Mapping[str, tuple[str, str, str]] | None = None,
         root_attributes: Mapping[str, Any] | None = None,
+        level: int = _CHILD_LEVEL,
+        chunk_level: int = _CHUNK_LEVEL,
     ):
+        for name, value in (("level", level), ("chunk_level", chunk_level)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be an int >= 0, got {value!r}")
+        if chunk_level > level:
+            raise ValueError(
+                f"chunk_level ({chunk_level}) must not exceed level ({level})"
+            )
+        self.level = level
+        self.chunk_level = chunk_level
         if time_chunk != "all" and (not isinstance(time_chunk, int) or time_chunk < 1):
             raise ValueError(
                 f"time_chunk must be a positive int or 'all', got {time_chunk!r}"
@@ -364,6 +387,21 @@ class ERA5Converter:
         self._map_cache: dict = {}
         self._sub_resampler_cache: dict = {}
         self._pl_level_ds: dict[int, xr.Dataset] = {}
+
+    @property
+    def n_cells(self) -> int:
+        """Number of cells of the output grid."""
+        return 12 * 4**self.level
+
+    @property
+    def n_chunks(self) -> int:
+        """Number of spatial chunks (cells at ``chunk_level``)."""
+        return 12 * 4**self.chunk_level
+
+    @property
+    def chunk_size(self) -> int:
+        """Number of output cells in one spatial chunk."""
+        return 4 ** (self.level - self.chunk_level)
 
     def grib_paths(self) -> dict[str, Path]:
         """The local GRIB files of each group (downloaded if missing).
@@ -541,13 +579,13 @@ class ERA5Converter:
         lon_enda = lat_enda = nr_enda = None
         if ds_enda is not None:
             lon_enda, lat_enda = self._extract_lonlat(ds_enda)
-            nr_enda = _get_resampler(lon_enda, lat_enda)
+            nr_enda = _get_resampler(lon_enda, lat_enda, self.level)
         lon_oper = lat_oper = nr_oper = None
         # the pressure levels are on the oper grid and share its resampler
         ds_grid = ds_oper if ds_oper is not None else ds_pl
         if ds_grid is not None:
             lon_oper, lat_oper = self._extract_lonlat(ds_grid)
-            nr_oper = _get_resampler(lon_oper, lat_oper)
+            nr_oper = _get_resampler(lon_oper, lat_oper, self.level)
         if ds_pl is not None and ds_oper is not None:
             lon_pl, lat_pl = self._extract_lonlat(ds_pl)
             if not (
@@ -611,7 +649,7 @@ class ERA5Converter:
 
         start_dt, end_dt = all_times[0], all_times[-1]
         n_times = len(all_times)
-        n_chunks = _N_PARENT
+        n_chunks = self.n_chunks
 
         self._init_zarr(
             output_path,
@@ -664,11 +702,11 @@ class ERA5Converter:
 
         cell_ids = healpix_geo.nested.zoom_to(
             chunk_index,
-            depth=_CHUNK_LEVEL,
-            new_depth=_CHILD_LEVEL,
+            depth=self.chunk_level,
+            new_depth=self.level,
         )[0]
-        start = chunk_index * _CHUNK_SIZE
-        chunk_sl = slice(start, start + _CHUNK_SIZE)
+        start = chunk_index * self.chunk_size
+        chunk_sl = slice(start, start + self.chunk_size)
 
         root = zarr.open_group(r.output_path, mode="a")
 
@@ -710,7 +748,7 @@ class ERA5Converter:
 
             grp["cell_ids"][chunk_sl] = cell_ids
 
-        log.debug(f"Chunk {chunk_index + 1}/{_N_PARENT} written.")
+        log.debug(f"Chunk {chunk_index + 1}/{self.n_chunks} written.")
 
     def _full_map(
         self,
@@ -737,14 +775,13 @@ class ERA5Converter:
         if full_map is not None:
             return full_map
 
-        nside = 2**_CHILD_LEVEL
         da = ds[var]
         vals = (
             da.isel({t_dim: t}).values.ravel().astype(np.float64)
             if t_dim
             else da.values.ravel().astype(np.float64)
         )
-        full_map = np.full(12 * nside**2, np.nan, dtype=np.float32)
+        full_map = np.full(self.n_cells, np.nan, dtype=np.float32)
 
         valid = np.isfinite(vals)
         n_valid = int(valid.sum())
@@ -794,7 +831,7 @@ class ERA5Converter:
             sub = PSFResampler(
                 lon_deg=lon[valid],
                 lat_deg=lat[valid],
-                level=_CHILD_LEVEL,
+                level=self.level,
                 threshold=_PSF_THRESHOLD,
                 verbose=False,
             )
@@ -850,7 +887,7 @@ class ERA5Converter:
             root.attrs.update(self.root_attributes)
 
         healpix_model = Healpix(
-            refinement_level=_CHILD_LEVEL,
+            refinement_level=self.level,
             indexing_scheme="nested",
             ellipsoid={"name": "wgs84"},
         )
@@ -875,9 +912,9 @@ class ERA5Converter:
                 grp.attrs["source_expver"] = expvers[group]
             grp.create_array(
                 "cell_ids",
-                shape=(_N_CHILD,),
+                shape=(self.n_cells,),
                 dtype=np.int64,
-                chunks=(_CHUNK_SIZE,),
+                chunks=(self.chunk_size,),
                 dimension_names=("cells",),
                 attributes=get_cf_cell_id_attrs(self.metadata),
             )
@@ -918,9 +955,9 @@ class ERA5Converter:
                 _, unit, long_name = meta[var]
                 grp.create_array(
                     var,
-                    shape=(n_times, _N_CHILD),
+                    shape=(n_times, self.n_cells),
                     dtype=np.float32,
-                    chunks=(time_chunk, _CHUNK_SIZE),
+                    chunks=(time_chunk, self.chunk_size),
                     fill_value=np.nan,
                     dimension_names=("time", "cells"),
                     attributes={
@@ -951,9 +988,9 @@ class ERA5Converter:
                     _, unit, long_name = self.pl_variables[var]
                     grp.create_array(
                         f"{var}{PL_SUFFIX}",
-                        shape=(n_times, n_levels, _N_CHILD),
+                        shape=(n_times, n_levels, self.n_cells),
                         dtype=np.float32,
-                        chunks=(time_chunk, 1, _CHUNK_SIZE),
+                        chunks=(time_chunk, 1, self.chunk_size),
                         fill_value=np.nan,
                         dimension_names=("time", PL_DIM, "cells"),
                         attributes={
@@ -976,7 +1013,8 @@ class ERA5Converter:
         if default_layout:
             description = (
                 f"ERA5 reanalysis surface fields (enda + oper streams) on "
-                f"HEALPix NESTED level {_CHILD_LEVEL} (~50 km/pixel)"
+                f"HEALPix NESTED level {self.level} "
+                f"(~{_cell_size_km(self.level)} km/pixel)"
             )
         else:
             streams = " + ".join(
@@ -993,7 +1031,8 @@ class ERA5Converter:
                     if r.vars_pl
                     else ""
                 )
-                + f") on HEALPix NESTED level {_CHILD_LEVEL} (~50 km/pixel)"
+                + f") on HEALPix NESTED level {self.level} "
+                f"(~{_cell_size_km(self.level)} km/pixel)"
             )
         grids = [ERA5_ENDA_GRID] if r.ds_enda is not None else []
         if r.ds_oper is not None or r.ds_pl is not None:
@@ -1031,23 +1070,23 @@ class ERA5Converter:
                 "created": now,
                 "product:type": "ADF_ECMWA",
                 "description": description,
-                "healpix:level": _CHILD_LEVEL,
-                "healpix:nside": 2**_CHILD_LEVEL,
+                "healpix:level": self.level,
+                "healpix:nside": 2**self.level,
                 "healpix:ordering": "NESTED",
                 "source_grid": f"Gaussian {'/'.join(grids)}",
                 "source_dataset": CDS_DATASET,
                 # the request of each GRIB file and the versions received
                 "source_requests": requests,
                 "source_expver": all_expvers,
-                "resampling:method": (f"PSFResampler(level={_CHILD_LEVEL})"),
+                "resampling:method": (f"PSFResampler(level={self.level})"),
                 "resampling:parameters": {
                     "resampler": "healpix_resample.PSFResampler",
-                    "level": _CHILD_LEVEL,
+                    "level": self.level,
                     "indexing_scheme": "nested",
                     "ellipsoid": "WGS84",
                     "threshold": _PSF_THRESHOLD,
                     "lam": _PSF_LAM,
-                    "chunk_level": _CHUNK_LEVEL,
+                    "chunk_level": self.chunk_level,
                     "clip": "to the source minimum and maximum of each field and time",
                     "masked_fields": (
                         "resampled from their valid source points only, one "
