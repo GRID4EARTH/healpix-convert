@@ -124,6 +124,8 @@ class _GribIndex:
 
         self.path = path
         self.offsets: dict[tuple[int, int, datetime], int] = {}
+        #: (startStep, endStep) of each message, hours
+        self.steps: dict[tuple[int, int, datetime], tuple[int, int]] = {}
         with open(path, "rb") as f:
             while (gid := eccodes.codes_grib_new_from_file(f)) is not None:
                 try:
@@ -139,6 +141,10 @@ class _GribIndex:
                         ).replace(tzinfo=UTC),
                     )
                     self.offsets[key] = int(eccodes.codes_get(gid, "offset"))
+                    self.steps[key] = (
+                        int(eccodes.codes_get(gid, "startStep")),
+                        int(eccodes.codes_get(gid, "endStep")),
+                    )
                 finally:
                     eccodes.codes_release(gid)
 
@@ -205,6 +211,13 @@ class ERA5HK27Source:
         same for ``sht``, close for the PSF methods
     lmax : truncation of the harmonic methods (default 639, T639)
     table : the variable table (default ``HK27_VARIABLES``)
+    forecast_fields : ``"mean_rate"`` (the 235xxx parameters) or
+        ``"accumulated"`` (tp, slhf, ...; see ``era5_hk27.with_accumulations``)
+    wind_from : ``"vo_d"`` (pressure-level wind from the archived vorticity
+        and divergence) or ``"grid"`` (u and v on the grid, the fallback)
+
+    A parameter missing from a delivered GRIB file is an error (MARS drops
+    some parameters from a request without saying so): see :meth:`check`.
     """
 
     def __init__(
@@ -219,10 +232,30 @@ class ERA5HK27Source:
         lmax: int = hk.ERA5_LMAX,
         table: dict[str, dict] | None = None,
         grid: str = hk.ERA5_GRID,
+        forecast_fields: str = hk.ERA5_FORECAST_FIELDS,
+        wind_from: str = "vo_d",
     ):
         self.day = date_type.fromisoformat(date)
         self.level = int(level)
-        self.table = hk.HK27_VARIABLES if table is None else table
+        table = hk.HK27_VARIABLES if table is None else table
+        if forecast_fields == "accumulated":
+            table = hk.with_accumulations(table)
+        elif forecast_fields != "mean_rate":
+            raise ValueError("forecast_fields must be 'mean_rate' or 'accumulated'")
+        if wind_from == "grid":
+            table = {name: dict(var) for name, var in table.items()}
+            for var in table.values():
+                if var["fallback_sources"] is not None:
+                    var.update(
+                        sources=var["fallback_sources"],
+                        vector_source=None,
+                        fallback_sources=None,
+                    )
+        elif wind_from != "vo_d":
+            raise ValueError("wind_from must be 'vo_d' or 'grid'")
+        self.forecast_fields = forecast_fields
+        self.wind_from = wind_from
+        self.table = table
         hk.validate(self.table)
         available = hk.available(self.table)
         names = list(available) if variables is None else list(variables)
@@ -365,7 +398,43 @@ class ERA5HK27Source:
                 self.access_used[name] = "local"
                 continue
             self.access_used[name] = fetcher._fetch(requests[name], path)
+        self.check()
         return paths
+
+    def _expected(self) -> dict[str, set[tuple[int, int, datetime]]]:
+        """The messages each file must hold: ``{file: {(paramId, level,
+        validity)}}``."""
+        expected: dict[str, set] = {}
+        for name in self.names:
+            var = self.table[name]
+            for src in var["sources"]:
+                levels = self.pressure_levels if src["levtype"] == "pl" else [0]
+                for valid in self.hours:
+                    file = self._file_of(src, valid)
+                    for level in levels:
+                        expected.setdefault(file, set()).add(
+                            (_param_id(src["param"]), level, valid)
+                        )
+        return expected
+
+    def check(self) -> None:
+        """Raise ``ValueError`` if a requested field is not in its file.
+
+        MARS leaves out a parameter it does not serve (ERA5 snow cover, for
+        example) without an error: the request succeeds and the field is
+        missing, which would otherwise surface hours later or not at all.
+        """
+        problems = []
+        for file, keys in self._expected().items():
+            missing = keys - set(self._index(file).offsets)
+            if missing:
+                params = sorted({k[0] for k in missing})
+                problems.append(
+                    f"{self.grib_paths()[file].name}: {len(missing)} fields "
+                    f"missing, paramId {params}"
+                )
+        if problems:
+            raise ValueError("ERA5 GRIB incomplete: " + "; ".join(problems))
 
     def provenance(self) -> dict[str, Any]:
         """Requests, how each file was obtained, and the method settings."""
@@ -378,6 +447,8 @@ class ERA5HK27Source:
             "psf": {"threshold": PSF_THRESHOLD, "lam": PSF_LAM},
             "ecmwf_condon_shortley": ECMWF_CONDON_SHORTLEY,
             "mean_before_resampling": self.mean_before_resampling,
+            "forecast_fields": self.forecast_fields,
+            "wind_from": self.wind_from,
         }
 
     def _index(self, name: str) -> _GribIndex:
@@ -400,7 +471,21 @@ class ERA5HK27Source:
     def _read(self, src: dict, valid: datetime, level: int) -> np.ndarray:
         file = self._file_of(src, valid)
         lev = level if src["levtype"] == "pl" else 0
-        return self._index(file).read((_param_id(src["param"]), lev, valid))
+        index = self._index(file)
+        key = (_param_id(src["param"]), lev, valid)
+        values = index.read(key)
+        if src.get("accumulated"):
+            start, end = index.steps[key]
+            if end - start > 1:
+                # accumulated from the start of the forecast: take the hour
+                previous = (key[0], lev, valid - timedelta(hours=1))
+                if previous not in index.offsets:
+                    raise ValueError(
+                        f"{index.path.name}: {key} accumulates over "
+                        f"{start}-{end} h and step {end - 1} is missing"
+                    )
+                values = values - index.read(previous)
+        return values * src.get("scale", 1.0)
 
     def lonlat(self) -> np.ndarray:
         """``(2, N)`` longitudes and (geodetic) latitudes of the grid points."""
