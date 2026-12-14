@@ -232,7 +232,7 @@ def test_default_tables_unchanged(tmp_path) -> None:
     assert props["description"].startswith(
         "ERA5 reanalysis surface fields (enda + oper"
     )
-    assert props["source_grid"] == "Gaussian N256/N320"
+    assert props["source_grid"] == "Gaussian N160/N320"
     assert props["resampling:parameters"]["ensemble_member"] == 0
     assert set(props["source_requests"]) == {ENDA_GROUP, OPER_GROUP}
 
@@ -350,7 +350,7 @@ def test_pressure_level_times_must_match_oper(tmp_path, no_psf) -> None:
 def test_cache_names_follow_the_tables() -> None:
     default = ERA5Converter(date="2026-08-12").grib_paths()
     assert default[OPER_GROUP].name == "era5_oper_20260812T00_N320.grib"  # as before
-    assert default[ENDA_GROUP].name == "era5_enda_20260812T00_N256.grib"
+    assert default[ENDA_GROUP].name == "era5_enda_20260812T00_m0_N160.grib"
 
     other = ERA5Converter(date="2026-08-12", **_oper_only()).grib_paths()
     assert other[OPER_GROUP].name != default[OPER_GROUP].name  # another table
