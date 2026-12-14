@@ -61,6 +61,9 @@ TAU_I = "PT1H"
 TAU_D = "P1D"
 #: PSFResampler settings (as the ERA5 converter)
 PSF_THRESHOLD = 0.5
+#: iterations of the ring analysis (healpix-analyse #155): without them the
+#: analysis on a reduced Gaussian grid leaves errors of about 1e-2
+RING_N_ITER = 10
 PSF_LAM = 0.0
 #: radius of the IFS sphere, m: vorticity and divergence refer to it
 IFS_RADIUS = 6_371_229.0
@@ -103,12 +106,28 @@ def _spin1_api():
             f"(issues #156, #157; missing: {', '.join(missing)})"
         )
     return (
-        lambda plan, u, v: plan.map2alm_spin(u, v),
+        lambda plan, u, v: plan.map2alm_spin(u, v, n_iter=RING_N_ITER),
         lambda plan, alm_e, alm_b: plan.alm2map_spin(alm_e, alm_b),
         lambda alm_curl, alm_div, radius: curl_div_to_eb(
             alm_curl=alm_curl, alm_div=alm_div, radius=radius
         ),
     )
+
+
+def _analyse(plan, values):
+    """Scalar ring analysis, iterated when the installed healpix-analyse
+    supports it (#155); a warning otherwise."""
+    import inspect
+    import warnings
+
+    if "n_iter" in inspect.signature(plan.map2alm).parameters:
+        return plan.map2alm(values, n_iter=RING_N_ITER)
+    warnings.warn(
+        "healpix-analyse without iterated ring analysis (#155): errors of about "
+        "1e-2 on reduced grids",
+        stacklevel=2,
+    )
+    return plan.map2alm(values)
 
 
 def _has_vector_psf() -> bool:
@@ -613,7 +632,7 @@ class ERA5HK27Source:
             alm = torch.as_tensor(np.stack([ecmwf_to_alm(v) for v in values]))
             alm = _truncate(alm, self.lmax)
         else:
-            alm = self._plan("grid").map2alm(torch.as_tensor(values))
+            alm = _analyse(self._plan("grid"), torch.as_tensor(values))
         return self._plan("healpix").alm2map(alm).numpy().astype(np.float32)
 
     def _resample(
@@ -651,6 +670,10 @@ class ERA5HK27Source:
                     alm_d = np.stack(
                         [ecmwf_to_alm(self._read(d_src, t, level)) for t in times]
                     )
+                    import torch
+
+                    alm_vo = _truncate(torch.as_tensor(alm_vo), self.lmax)
+                    alm_d = _truncate(torch.as_tensor(alm_d), self.lmax)
                     alm_e, alm_b = curl_div_to_eb(alm_vo, alm_d, IFS_RADIUS)
                 else:
                     u = np.stack(
