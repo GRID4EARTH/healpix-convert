@@ -43,6 +43,7 @@ dependencies = [
 cams = ["requests"]
 climatedt = ["cfgrib", "destinelab", "polytope-client"]
 era5 = ["cdsapi", "cfgrib"]
+glorys = ["copernicusmarine"]
 
 [project.urls]
 Documentation = "https://grid4earth.eu/healpix-convert/"
