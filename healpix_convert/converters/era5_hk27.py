@@ -61,6 +61,10 @@ TAU_I = "PT1H"
 TAU_D = "P1D"
 #: PSFResampler settings (as the ERA5 converter)
 PSF_THRESHOLD = 0.5
+#: damping of a second PSF fit, done when the fit with ``PSF_LAM`` fails its
+#: convergence checks (``PSFConvergenceWarning``); the value proposed in
+#: healpix-resample #153/#154
+PSF_LAM_RETRY = 0.03
 #: iterations of the ring analysis (healpix-analyse #155): without them the
 #: analysis on a reduced Gaussian grid leaves errors of about 1e-2
 RING_N_ITER = 10
@@ -128,6 +132,56 @@ def _analyse(plan, values):
         stacklevel=2,
     )
     return plan.map2alm(values)
+
+
+def _convergence_warning():
+    """``PSFConvergenceWarning`` of healpix-resample, or ``None`` if the
+    installed version has none (then no fit is retried)."""
+    try:
+        from healpix_resample.psf import PSFConvergenceWarning
+    except ImportError:
+        return None
+    return PSFConvergenceWarning
+
+
+def _fit_with_retry(fit) -> tuple[Any, dict[str, Any]]:
+    """``fit(lam)`` with ``PSF_LAM``, again with ``PSF_LAM_RETRY`` if the
+    first one raised ``PSFConvergenceWarning``.
+
+    Every warning is passed on to the caller. Returns the result kept and
+    ``{"lam_used", "lam_retried", "converged"}``; ``converged`` is False when
+    the fit kept still raised the warning.
+    """
+    import warnings
+
+    category = _convergence_warning()
+
+    def run(lam):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = fit(lam)
+        for w in caught:
+            warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
+        failed = category is not None and any(
+            issubclass(w.category, category) for w in caught
+        )
+        return result, failed
+
+    result, failed = run(PSF_LAM)
+    lam_used, retried = PSF_LAM, False
+    if failed and PSF_LAM_RETRY != PSF_LAM:
+        log.warning(
+            "PSF fit did not converge with lam=%s; redoing it with lam=%s",
+            PSF_LAM,
+            PSF_LAM_RETRY,
+        )
+        result, failed = run(PSF_LAM_RETRY)
+        lam_used, retried = PSF_LAM_RETRY, True
+    return result, {
+        "lam_used": lam_used,
+        "lam_retried": retried,
+        "converged": not failed,
+    }
 
 
 def _has_vector_psf() -> bool:
@@ -489,7 +543,11 @@ class ERA5HK27Source:
             "source_access": dict(self.access_used),
             "source_latitude": hk.ERA5_LATITUDE,
             "lmax": self.lmax,
-            "psf": {"threshold": PSF_THRESHOLD, "lam": PSF_LAM},
+            "psf": {
+                "threshold": PSF_THRESHOLD,
+                "lam": PSF_LAM,
+                "lam_retry": PSF_LAM_RETRY,
+            },
             "ecmwf_condon_shortley": ECMWF_CONDON_SHORTLEY,
             "mean_before_resampling": self.mean_before_resampling,
             "forecast_fields": self.forecast_fields,
@@ -590,7 +648,7 @@ class ERA5HK27Source:
                 )
         return self._plans[which]
 
-    def _psf(self, values: np.ndarray, var: dict) -> tuple[np.ndarray, dict]:
+    def _psf_plan(self):
         from healpix_resample import PSFResampler
 
         if "psf" not in self._plans:
@@ -604,12 +662,18 @@ class ERA5HK27Source:
                 area=self._gauss_area(),
                 verbose=False,
             )
-        res = self._plans["psf"].resample(
-            values,
-            lam=PSF_LAM,
-            clip=var["clip"],
-            conservative=var["method"] == "psf_conservative",
-            return_info=True,
+        return self._plans["psf"]
+
+    def _psf(self, values: np.ndarray, var: dict) -> tuple[np.ndarray, dict]:
+        plan = self._psf_plan()
+        res, retry = _fit_with_retry(
+            lambda lam: plan.resample(
+                values,
+                lam=lam,
+                clip=var["clip"],
+                conservative=var["method"] == "psf_conservative",
+                return_info=True,
+            )
         )
         out = np.full((values.shape[0], self.n_cells), np.nan, dtype=np.float32)
         out[:, np.asarray(res.cell_ids)] = np.asarray(res.cell_data, dtype=np.float32)
@@ -622,6 +686,7 @@ class ERA5HK27Source:
             "cg_residual_norms": as_list(res.cg_residual_norms),
             "n_clipped_low": as_list(res.n_clipped_low),
             "n_clipped_high": as_list(res.n_clipped_high),
+            **retry,
         }
         return out, diag
 
@@ -723,8 +788,8 @@ class ERA5HK27Source:
         v = np.stack([self._source_values(v_name, t, level_index) for t in times])
         if tau == TAU_D and self.mean_before_resampling:
             u, v = np.nanmean(u, 0, keepdims=True), np.nanmean(v, 0, keepdims=True)
-        self._psf(u[:1], {"clip": None, "method": "psf"})  # builds the plan
-        res = self._plans["psf"].resample_vector(u, v, lam=PSF_LAM)
+        plan = self._psf_plan()
+        res, retry = _fit_with_retry(lambda lam: plan.resample_vector(u, v, lam=lam))
         maps = []
         for comp in (res.u, res.v):
             out = np.full((u.shape[0], self.n_cells), np.nan, dtype=np.float32)
@@ -737,6 +802,7 @@ class ERA5HK27Source:
                 None if res.cg_niters is None else np.asarray(res.cg_niters).tolist()
             ),
             "n_speed_above_input": np.asarray(res.n_speed_above_input).tolist(),
+            **retry,
         }
         return maps[0], maps[1], diag
 
