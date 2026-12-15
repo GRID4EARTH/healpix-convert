@@ -220,6 +220,9 @@ def test_psf_conservative_flux(src4) -> None:
         "cg_residual_norms",
         "n_clipped_low",
         "n_clipped_high",
+        "lam_used",
+        "lam_retried",
+        "converged",
     }
 
 
@@ -408,3 +411,87 @@ def test_wind_from_the_grid(tmp_path) -> None:
     assert requests["pl_an_gg"]["param"] == "131.128/132.128"
     default = ERA5HK27Source(DATE, variables=["ua", "va"], local_dir=tmp_path)
     assert default.requests()["pl_an_sh"]["param"] == "138.128/155.128"
+
+
+def _failing_at(monkeypatch, method, bad_lams):
+    """Wrap ``PSFResampler.<method>`` so that it raises
+    ``PSFConvergenceWarning`` for the dampings in ``bad_lams``; returns the
+    list of dampings asked."""
+    from healpix_resample import PSFResampler
+    from healpix_resample.psf import PSFConvergenceWarning
+
+    real = getattr(PSFResampler, method)
+    asked = []
+
+    def wrapped(self, *args, lam=0.0, **kw):
+        asked.append(lam)
+        if lam in bad_lams:
+            import warnings
+
+            warnings.warn("stand-in: no convergence", PSFConvergenceWarning)
+        return real(self, *args, lam=lam, **kw)
+
+    monkeypatch.setattr(PSFResampler, method, wrapped)
+    return asked
+
+
+@pytest.mark.parametrize(
+    "bad, converged", [((0.0,), True), ((0.0, source_module.PSF_LAM_RETRY), False)]
+)
+def test_psf_retried_with_damping(src4, monkeypatch, bad, converged) -> None:
+    pytest.importorskip("healpix_resample.psf").PSFConvergenceWarning
+    asked = _failing_at(monkeypatch, "resample", bad)
+    with pytest.warns(RuntimeWarning, match="stand-in"):  # passed on
+        values, diag = src4.field("pr", "PT1H")
+    assert asked == [0.0, source_module.PSF_LAM_RETRY]
+    assert diag["lam_used"] == source_module.PSF_LAM_RETRY
+    assert diag["lam_retried"] is True
+    assert diag["converged"] is converged
+    assert np.isfinite(values).any()
+
+
+def test_psf_not_retried_when_converged(src4, monkeypatch) -> None:
+    pytest.importorskip("healpix_resample.psf").PSFConvergenceWarning
+    asked = _failing_at(monkeypatch, "resample", ())
+    _, diag = src4.field("pr", "PT1H")
+    assert asked == [0.0]
+    assert diag["lam_used"] == 0.0
+    assert diag["lam_retried"] is False and diag["converged"] is True
+
+
+def test_vector_psf_retried_with_damping(src4, monkeypatch) -> None:
+    """Vector fit: the stand-in for resample_vector (as above) is wrapped to
+    fail at lam=0."""
+    from types import SimpleNamespace
+
+    from healpix_resample import PSFResampler
+
+    pytest.importorskip("healpix_resample.psf").PSFConvergenceWarning
+    if not hasattr(PSFResampler, "resample_vector"):
+
+        def resample_vector(self, u, v, **kw):
+            ru = self.resample(u, return_info=True, **kw)
+            rv = self.resample(v, return_info=True, **kw)
+            return SimpleNamespace(
+                u=ru.cell_data,
+                v=rv.cell_data,
+                cell_ids=ru.cell_ids,
+                cg_niters=ru.cg_niters,
+                n_speed_above_input=np.zeros(np.shape(u)[0], dtype=int),
+            )
+
+        monkeypatch.setattr(
+            PSFResampler, "resample_vector", resample_vector, raising=False
+        )
+    asked = _failing_at(monkeypatch, "resample_vector", (0.0,))
+    src4.vector_method = "psf_vector"
+    monkeypatch.setattr(
+        source_module,
+        "_spin1_api",
+        lambda: (_ for _ in ()).throw(NotImplementedError("no spin-1")),
+    )
+    with pytest.warns(RuntimeWarning, match="stand-in"):
+        _, diag = src4.field("uas", "PT1H")
+    assert asked == [0.0, source_module.PSF_LAM_RETRY]
+    assert diag["lam_used"] == source_module.PSF_LAM_RETRY
+    assert diag["lam_retried"] is True and diag["converged"] is True
