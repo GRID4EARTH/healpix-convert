@@ -68,7 +68,13 @@ PSF_LAM_RETRY = 0.03
 #: iterations of the ring analysis (healpix-analyse #155): without them the
 #: analysis on a reduced Gaussian grid leaves errors of about 1e-2
 RING_N_ITER = 10
-PSF_LAM = 0.0
+#: damping of the PSF fit: without it a fit with bounds (``clip``) does not
+#: converge and is noisy at small scales (healpix-convert #183); 0.03 is
+#: the value of the ERA5 HK27 trial, which fields without bounds ignore
+PSF_LAM = 0.03
+#: ``conservative`` argument of ``PSFResampler.resample`` for each PSF method;
+#: ``"scale"`` needs healpix-resample with #185
+PSF_CONSERVATIVE = {"psf": False, "psf_conservative": True, "psf_scale": "scale"}
 #: radius of the IFS sphere, m: vorticity and divergence refer to it
 IFS_RADIUS = 6_371_229.0
 #: ECMWF spectral coefficients to orthonormal a_lm: a_lm = sqrt(4 pi) X_n^m,
@@ -671,7 +677,7 @@ class ERA5HK27Source:
                 values,
                 lam=lam,
                 clip=var["clip"],
-                conservative=var["method"] == "psf_conservative",
+                conservative=PSF_CONSERVATIVE[var["method"]],
                 return_info=True,
             )
         )
