@@ -440,6 +440,7 @@ def _failing_at(monkeypatch, method, bad_lams):
 )
 def test_psf_retried_with_damping(src4, monkeypatch, bad, converged) -> None:
     pytest.importorskip("healpix_resample.psf").PSFConvergenceWarning
+    monkeypatch.setattr(source_module, "PSF_LAM", 0.0)  # the retry path
     asked = _failing_at(monkeypatch, "resample", bad)
     with pytest.warns(RuntimeWarning, match="stand-in"):  # passed on
         values, diag = src4.field("pr", "PT1H")
@@ -452,11 +453,23 @@ def test_psf_retried_with_damping(src4, monkeypatch, bad, converged) -> None:
 
 def test_psf_not_retried_when_converged(src4, monkeypatch) -> None:
     pytest.importorskip("healpix_resample.psf").PSFConvergenceWarning
+    monkeypatch.setattr(source_module, "PSF_LAM", 0.0)
     asked = _failing_at(monkeypatch, "resample", ())
     _, diag = src4.field("pr", "PT1H")
     assert asked == [0.0]
     assert diag["lam_used"] == 0.0
     assert diag["lam_retried"] is False and diag["converged"] is True
+
+
+def test_psf_damped_by_default(src4, monkeypatch) -> None:
+    """healpix-convert #183: the first fit is already damped, with the value
+    of the ERA5 HK27 trial, so it is not redone."""
+    pytest.importorskip("healpix_resample.psf").PSFConvergenceWarning
+    assert source_module.PSF_LAM == 0.03
+    asked = _failing_at(monkeypatch, "resample", ())
+    _, diag = src4.field("pr", "PT1H")
+    assert asked == [0.03]
+    assert diag["lam_used"] == 0.03 and diag["lam_retried"] is False
 
 
 def test_vector_psf_retried_with_damping(src4, monkeypatch) -> None:
@@ -467,6 +480,7 @@ def test_vector_psf_retried_with_damping(src4, monkeypatch) -> None:
     from healpix_resample import PSFResampler
 
     pytest.importorskip("healpix_resample.psf").PSFConvergenceWarning
+    monkeypatch.setattr(source_module, "PSF_LAM", 0.0)  # the retry path
     if not hasattr(PSFResampler, "resample_vector"):
 
         def resample_vector(self, u, v, **kw):
