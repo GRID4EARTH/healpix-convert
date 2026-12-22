@@ -233,6 +233,28 @@ def test_psf_bounds_inside_the_solve(src4) -> None:
     assert diag["n_clipped_low"] is not None
 
 
+def test_psf_scale_keeps_the_bounds_and_the_mean(src4) -> None:
+    """#182: the bound at 0 raises the mean of a sharp field; ``psf_scale``
+    gives it back and stays within the bound."""
+    import inspect
+
+    from healpix_resample import PSFResampler
+
+    if '"scale"' not in inspect.getsource(PSFResampler.resample):
+        pytest.skip("healpix-resample without conservative='scale'")
+    lon, lat = src4.lonlat()
+    values = np.where(np.abs(lat) < 10, 0.02, 0.0)[None]
+    area = src4._gauss_area()
+    target = np.sum(values * area) / np.sum(area)
+    errors = {}
+    for method in ("psf", "psf_scale"):
+        out, _ = src4._psf(values, {"clip": (0.0, None), "method": method})
+        assert np.nanmin(out) >= 0.0
+        errors[method] = abs(np.nanmean(out) / target - 1)
+    assert errors["psf_scale"] < 5e-3
+    assert errors["psf_scale"] <= errors["psf"]
+
+
 def test_formula(src4) -> None:
     values, _ = src4.field("huss", "P1D")
     assert values.shape == (1, 12 * 4**4)

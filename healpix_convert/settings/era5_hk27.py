@@ -43,6 +43,10 @@ Resampling methods
 ``psf_conservative``
     The same fit with the integral of the field kept (``conservative=True``),
     for fluxes and precipitation.
+``psf_scale``
+    The bounded fit scaled towards its bound so that the integral is kept
+    (``conservative="scale"``), for sparse fields: the cloud variables on
+    pressure levels, whose mean the bound at 0 raises (#182).
 
 Sign conventions
 ----------------
@@ -118,7 +122,7 @@ RD = 287.0597  # J kg-1 K-1, dry air (IFS value)
 RV = 461.5250  # J kg-1 K-1, water vapour (IFS value)
 RHO_WATER = 1000.0  # kg m-3
 
-METHODS = ("sht", "sht_spin1", "psf", "psf_conservative")
+METHODS = ("sht", "sht_spin1", "psf", "psf_conservative", "psf_scale")
 STATUSES = ("ok", "approximate", "unavailable")
 REALMS = ("atmosphere", "ocean", "seaice", "land")
 SOURCES = ("era5",)
@@ -711,7 +715,7 @@ HK27_3D_VARIABLES: dict[str, dict[str, Any]] = {
         "1",
         "atmosphere",
         sources=(_pl("248.128", "cc"),),
-        method="psf_conservative",
+        method="psf_scale",
         clip=_FRACTION,
         levels="pressure",
         note="not in the HK27 request table; asked in the needs note of 2026-12-14",
@@ -740,7 +744,7 @@ HK27_3D_VARIABLES: dict[str, dict[str, Any]] = {
         "kg kg-1",
         "atmosphere",
         sources=(_pl("246.128", "clwc"),),
-        method="psf_conservative",
+        method="psf_scale",
         clip=_NONNEG,
         levels="pressure",
     ),
@@ -749,7 +753,7 @@ HK27_3D_VARIABLES: dict[str, dict[str, Any]] = {
         "kg kg-1",
         "atmosphere",
         sources=(_pl("247.128", "ciwc"),),
-        method="psf_conservative",
+        method="psf_scale",
         clip=_NONNEG,
         levels="pressure",
     ),
@@ -758,7 +762,7 @@ HK27_3D_VARIABLES: dict[str, dict[str, Any]] = {
         "kg kg-1",
         "atmosphere",
         sources=(_pl("75.128", "crwc"),),
-        method="psf_conservative",
+        method="psf_scale",
         clip=_NONNEG,
         levels="pressure",
     ),
@@ -767,7 +771,7 @@ HK27_3D_VARIABLES: dict[str, dict[str, Any]] = {
         "kg kg-1",
         "atmosphere",
         sources=(_pl("76.128", "cswc"),),
-        method="psf_conservative",
+        method="psf_scale",
         clip=_NONNEG,
         levels="pressure",
     ),
