@@ -157,8 +157,15 @@ def test_validate_refuses_half_a_vector():
 def test_cloud_fraction_on_pressure_levels():
     cl = hk.HK27_VARIABLES["cl"]
     assert cl["sources"][0]["param"] == "248.128"
-    assert cl["method"] == "psf" and cl["clip"] == (0.0, 1.0)
+    assert cl["method"] == "psf_conservative" and cl["clip"] == (0.0, 1.0)
     assert cl["levels"] == "pressure"
+
+
+def test_hydrometeors_keep_their_mean():
+    """healpix-convert #182: sparse fields on pressure levels are fitted
+    with the conservative PSF, which keeps the global mean."""
+    for name in ("cl", "clw", "cli", "qr", "qs"):
+        assert hk.HK27_VARIABLES[name]["method"] == "psf_conservative", name
 
 
 def test_snow_fraction_is_derived():
