@@ -149,7 +149,8 @@ def validate_day(
                 entry["conservation_rel"] = relative_difference(
                     source_integral(before, area), healpix_integral(hourly)
                 )
-            if var["tau_m"]:
+            # a forecast field: its day is 01 to 24 UTC, not the 24 hourly maps
+            if var["tau_m"] and source._times(name, "P1D") == source.hours:
                 daily, _ = source.field(name, "P1D", level_index)
                 entry["daily_vs_hourly_mean_max"] = float(
                     np.nanmax(np.abs(daily[0] - np.nanmean(hourly, axis=0)))

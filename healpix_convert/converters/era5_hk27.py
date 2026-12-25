@@ -296,7 +296,8 @@ class ERA5HK27Source:
 
     Parameters
     ----------
-    date : the day, ``YYYY-MM-DD``; hourly fields are 00 to 23 UTC
+    date : the day, ``YYYY-MM-DD``; hourly fields are 00 to 23 UTC, daily means
+        are over 00 to 24 UTC (see :meth:`_times`)
     level : HEALPix refinement level of the output (default 8)
     variables : names of the table to convert (default: all available)
     pressure_levels : hPa (default the 25 of the request)
@@ -394,6 +395,13 @@ class ERA5HK27Source:
         start = datetime(self.day.year, self.day.month, self.day.day, tzinfo=UTC)
         return [start + timedelta(hours=h) for h in range(24)]
 
+    @property
+    def forecast_hours(self) -> list[datetime]:
+        """00 to 24 UTC: what the forecast fields need, the 24 hourly stamps and
+        the one that ends the last hour of the day (no larger request: MARS gives
+        step 6 of the 18 UTC forecast anyway)."""
+        return [*self.hours, self.hours[-1] + timedelta(hours=1)]
+
     def _taus(self, var: dict) -> list[str]:
         taus = [TAU_I] if (var["written_tau_i"] or var["tau_i"]) else []
         return taus + ([TAU_D] if var["tau_m"] else [])
@@ -459,7 +467,7 @@ class ERA5HK27Source:
                 "grid": self.grid,
             }  # fmt: skip
         if params := self._params("sfc", "fc", "gg"):
-            for request in forecast_requests(self.hours):
+            for request in forecast_requests(self.forecast_hours):
                 out[f"sfc_fc_{request['time'][:2]}"] = {
                     **common, "type": "fc", "levtype": "sfc", **request,
                     "param": "/".join(params), "grid": self.grid,
@@ -514,7 +522,8 @@ class ERA5HK27Source:
             var = self.table[name]
             for src in var["sources"]:
                 levels = self.pressure_levels if src["levtype"] == "pl" else [0]
-                for valid in self.hours:
+                times = self.forecast_hours if src["type"] == "fc" else self.hours
+                for valid in times:
                     file = self._file_of(src, valid)
                     for level in levels:
                         expected.setdefault(file, set()).add(
@@ -722,7 +731,7 @@ class ERA5HK27Source:
         pair, component = var["vector"]
         key = (pair, tau, level_index)
         if key not in self._vector_cache:
-            times = self._times(tau)
+            times = self._times(name, tau)
             u_name, v_name = hk.vector_pairs(self.table)[pair]
             method = self._vector_method(var)
             diag: dict = {}
@@ -812,7 +821,14 @@ class ERA5HK27Source:
         }
         return maps[0], maps[1], diag
 
-    def _times(self, tau: str) -> list[datetime]:
+    def _times(self, name: str, tau: str) -> list[datetime]:
+        """The stamps read for a variable at a time scale: 00 to 23 UTC, but 01
+        to 24 for the daily mean of a forecast field. Such a value is the mean
+        over the hour that ends at its stamp, so the day is 00 to 24 UTC (#186).
+        """
+        forecast = any(s["type"] == "fc" for s in self.table[name]["sources"])
+        if tau == TAU_D and forecast:
+            return self.forecast_hours[1:]
         return self.hours
 
     # ── the public entry point ──────────────────────────────────────────────
@@ -842,7 +858,7 @@ class ERA5HK27Source:
         if var["method"] == "sht_spin1":
             return self._vector(name, tau, level_index)
         values = np.stack(
-            [self._source_values(name, t, level_index) for t in self.hours]
+            [self._source_values(name, t, level_index) for t in self._times(name, tau)]
         )
         if tau == TAU_D and self.mean_before_resampling:
             values = np.nanmean(values, axis=0, keepdims=True)

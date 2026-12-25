@@ -33,6 +33,8 @@ LEVEL = 5  # holds lmax 63 of the samples (3 * 32 - 1 = 95)
 LMAX = 63
 LEVELS = [500, 850]
 HOURS = [datetime(2026, 8, 12, tzinfo=UTC) + timedelta(hours=h) for h in range(24)]
+#: the forecast fields also need the hour that ends the day
+FC_HOURS = [*HOURS, HOURS[-1] + timedelta(hours=1)]
 
 
 def _tas(lon, lat, hour):
@@ -100,7 +102,7 @@ def _write(src):
                 _grid_message(f, wind, t, lambda lon, lat, s=scale: s * _wind(lon, lat))
     for hour in (6, 18):
         with open(paths[f"sfc_fc_{hour:02d}"], "wb") as f:
-            for t in HOURS:
+            for t in FC_HOURS:
                 base, step = source_module._era5.forecast_base(t)
                 if base.hour == hour:
                     _grid_message(
@@ -169,6 +171,34 @@ def test_requests(src) -> None:
     # file names change with the request
     other = ERA5HK27Source(DATE, variables=["tas"], local_dir=src.local_dir)
     assert other.grib_paths()["sfc_an"] != src.grib_paths()["sfc_an"]
+
+
+def test_daily_mean_of_a_forecast_field_is_00_to_24(src) -> None:
+    # the value of a forecast field is the mean over the hour that ends at its stamp
+    assert src._times("pr", "PT1H") == src._times("tas", "P1D") == HOURS
+    assert src._times("pr", "P1D") == FC_HOURS[1:]
+    # step 6 of the 18 UTC forecast of the day: already in the request of 00 to 23
+    assert src.requests()["sfc_fc_18"]["step"] == "/".join(map(str, range(1, 13)))
+
+
+def test_daily_mean_reads_the_stamps_01_to_24(src4, monkeypatch) -> None:
+    n = src4.lonlat().shape[1]
+    monkeypatch.setattr(
+        src4,
+        "_source_values",
+        lambda name, t, level: np.full(n, 1e-4 * ((t - HOURS[0]) / timedelta(hours=1))),
+    )
+    daily, _ = src4.field("pr", "P1D")
+    hourly, _ = src4.field("pr", "PT1H")
+    assert np.nanmean(daily) == pytest.approx(1e-4 * 12.5, rel=1e-3)
+    assert np.nanmean(hourly) == pytest.approx(1e-4 * 11.5, rel=1e-3)
+
+
+def test_missing_last_hour_is_an_error(src) -> None:
+    index = src._index("sfc_fc_18")
+    del index.offsets[(235055, 0, FC_HOURS[-1])]
+    with pytest.raises(ValueError, match="1 fields missing"):
+        src.check()
 
 
 def test_download_uses_local_files(src) -> None:
