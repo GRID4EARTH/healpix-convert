@@ -313,6 +313,9 @@ class ERA5HK27Source:
     some parameters from a request without saying so): see :meth:`check`.
     """
 
+    #: coverage threshold of the PSF fit
+    psf_threshold = PSF_THRESHOLD
+
     def __init__(
         self,
         date: str,
@@ -544,7 +547,7 @@ class ERA5HK27Source:
             "source_latitude": hk.ERA5_LATITUDE,
             "lmax": self.lmax,
             "psf": {
-                "threshold": PSF_THRESHOLD,
+                "threshold": self.psf_threshold,
                 "lam": PSF_LAM,
                 "lam_retry": PSF_LAM_RETRY,
             },
@@ -657,7 +660,7 @@ class ERA5HK27Source:
                 lon_deg=lon,
                 lat_deg=lat,
                 level=self.level,
-                threshold=PSF_THRESHOLD,
+                threshold=self.psf_threshold,
                 ellipsoid="WGS84",
                 area=self._gauss_area(),
                 verbose=False,

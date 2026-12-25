@@ -110,6 +110,7 @@ def test_levels_and_table() -> None:
         c.CAMSHK27Source(DATE, pressure_levels=[750, 850])
     table = c.CAMS_HK27_VARIABLES
     assert table["o3"]["sources"][0]["param"] == "210203"
+    assert table["o3vi"]["sources"][0]["param"] == "210206"
     assert all(s["repr"] == "gg" for v in table.values() for s in v["sources"])
     assert table["aod550"]["clip"] == (0.0, None)
 
@@ -146,3 +147,15 @@ def test_missing_variable_is_an_error(tmp_path) -> None:
     _write(src, skip=(210207,))
     with pytest.raises(ValueError, match=r"paramId \[210207\]"):
         src.download()
+
+
+def test_psf_leaves_no_empty_cell_on_n128(tmp_path) -> None:
+    """The N128 grid at level 7 (#188): the ERA5 threshold leaves holes."""
+    gid = eccodes.codes_grib_new_from_samples("reduced_gg_pl_128_grib2")
+    lon = eccodes.codes_get_array(gid, "longitudes")
+    lat = eccodes.codes_get_array(gid, "latitudes")
+    eccodes.codes_release(gid)
+    src = c.CAMSHK27Source(DATE, variables=["aod550"], local_dir=tmp_path)
+    src._lonlat = np.stack([lon, lat])
+    assert src.provenance()["psf"]["threshold"] == 0.3
+    assert len(src._psf_plan().cell_ids) == src.n_cells

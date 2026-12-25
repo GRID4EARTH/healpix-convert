@@ -37,6 +37,9 @@ CAMS_DATASET = "cams-global-reanalysis-eac4"
 CAMS_GRID = "N128"
 CAMS_LMAX = 255  # EAC4 is TL255
 CAMS_LEVEL = 7  # about 50 km; N128 is about 80 km
+#: PSF coverage threshold: the 0.5 of ERA5 leaves 12% of the level-7 cells empty
+#: on N128, 0.3 leaves none (#188)
+CAMS_PSF_THRESHOLD = 0.3
 CAMS_HOURS = tuple(range(0, 24, 3))
 #: HK27 pressure levels absent from EAC4
 CAMS_MISSING_LEVELS = (750, 875, 975)
@@ -53,7 +56,7 @@ ADS_NAMES: dict[str, str] = {
     "168.128": "2m_dewpoint_temperature",
     "134.128": "surface_pressure",
     "137.128": "total_column_water_vapour",
-    "206.128": "total_column_ozone",
+    "210206": "total_column_ozone",
     "130.128": "temperature",
     "133.128": "specific_humidity",
     "210203": "ozone",
@@ -74,7 +77,7 @@ _FROM_ERA5 = (
     "pres_msl", "tas", "uas", "vas", "huss", "prw", "o3vi", "ta", "hus", "o3", "rho",
 )  # fmt: skip
 #: ERA5 source params replaced by the CAMS ones
-_PARAM_SWAP = {"203.128": "210203"}
+_PARAM_SWAP = {"203.128": "210203", "206.128": "210206"}
 
 #: AOD fields (not HK27 names): name -> (paramId, long name)
 CAMS_AOD: dict[str, tuple[str, str]] = {
@@ -135,6 +138,7 @@ class CAMSHK27Source(_era5_hk27.ERA5HK27Source):
     """
 
     TAU = "PT3H"
+    psf_threshold = CAMS_PSF_THRESHOLD
 
     def __init__(
         self,
@@ -191,6 +195,7 @@ class CAMSHK27Source(_era5_hk27.ERA5HK27Source):
             "source_requests": self.requests(),
             "source_access": dict(self.access_used),
             "lmax": self.lmax,
+            "psf": super().provenance()["psf"],
             "mean_before_resampling": self.mean_before_resampling,
             "missing_pressure_levels": list(CAMS_MISSING_LEVELS),
         }
