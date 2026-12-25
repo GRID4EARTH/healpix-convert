@@ -33,6 +33,8 @@ LEVEL = 5  # holds lmax 63 of the samples (3 * 32 - 1 = 95)
 LMAX = 63
 LEVELS = [500, 850]
 HOURS = [datetime(2026, 8, 12, tzinfo=UTC) + timedelta(hours=h) for h in range(24)]
+#: the forecast fields also need the hour that ends the day
+FC_HOURS = [*HOURS, HOURS[-1] + timedelta(hours=1)]
 
 
 def _tas(lon, lat, hour):
@@ -100,7 +102,7 @@ def _write(src):
                 _grid_message(f, wind, t, lambda lon, lat, s=scale: s * _wind(lon, lat))
     for hour in (6, 18):
         with open(paths[f"sfc_fc_{hour:02d}"], "wb") as f:
-            for t in HOURS:
+            for t in FC_HOURS:
                 base, step = source_module._era5.forecast_base(t)
                 if base.hour == hour:
                     _grid_message(
@@ -171,6 +173,34 @@ def test_requests(src) -> None:
     assert other.grib_paths()["sfc_an"] != src.grib_paths()["sfc_an"]
 
 
+def test_daily_mean_of_a_forecast_field_is_00_to_24(src) -> None:
+    # the value of a forecast field is the mean over the hour that ends at its stamp
+    assert src._times("pr", "PT1H") == src._times("tas", "P1D") == HOURS
+    assert src._times("pr", "P1D") == FC_HOURS[1:]
+    # step 6 of the 18 UTC forecast of the day: already in the request of 00 to 23
+    assert src.requests()["sfc_fc_18"]["step"] == "/".join(map(str, range(1, 13)))
+
+
+def test_daily_mean_reads_the_stamps_01_to_24(src4, monkeypatch) -> None:
+    n = src4.lonlat().shape[1]
+    monkeypatch.setattr(
+        src4,
+        "_source_values",
+        lambda name, t, level: np.full(n, 1e-4 * ((t - HOURS[0]) / timedelta(hours=1))),
+    )
+    daily, _ = src4.field("pr", "P1D")
+    hourly, _ = src4.field("pr", "PT1H")
+    assert np.nanmean(daily) == pytest.approx(1e-4 * 12.5, rel=1e-3)
+    assert np.nanmean(hourly) == pytest.approx(1e-4 * 11.5, rel=1e-3)
+
+
+def test_missing_last_hour_is_an_error(src) -> None:
+    index = src._index("sfc_fc_18")
+    del index.offsets[(235055, 0, FC_HOURS[-1])]
+    with pytest.raises(ValueError, match="1 fields missing"):
+        src.check()
+
+
 def test_download_uses_local_files(src) -> None:
     src.download()
     assert set(src.access_used.values()) == {"local"}
@@ -231,6 +261,28 @@ def test_psf_bounds_inside_the_solve(src4) -> None:
     finite = values[np.isfinite(values)]
     assert finite.min() >= 0.0
     assert diag["n_clipped_low"] is not None
+
+
+def test_psf_scale_keeps_the_bounds_and_the_mean(src4) -> None:
+    """#182: the bound at 0 raises the mean of a sharp field; ``psf_scale``
+    gives it back and stays within the bound."""
+    import inspect
+
+    from healpix_resample import PSFResampler
+
+    if '"scale"' not in inspect.getsource(PSFResampler.resample):
+        pytest.skip("healpix-resample without conservative='scale'")
+    lon, lat = src4.lonlat()
+    values = np.where(np.abs(lat) < 10, 0.02, 0.0)[None]
+    area = src4._gauss_area()
+    target = np.sum(values * area) / np.sum(area)
+    errors = {}
+    for method in ("psf", "psf_scale"):
+        out, _ = src4._psf(values, {"clip": (0.0, None), "method": method})
+        assert np.nanmin(out) >= 0.0
+        errors[method] = abs(np.nanmean(out) / target - 1)
+    assert errors["psf_scale"] < 5e-3
+    assert errors["psf_scale"] <= errors["psf"]
 
 
 def test_formula(src4) -> None:
@@ -440,6 +492,7 @@ def _failing_at(monkeypatch, method, bad_lams):
 )
 def test_psf_retried_with_damping(src4, monkeypatch, bad, converged) -> None:
     pytest.importorskip("healpix_resample.psf").PSFConvergenceWarning
+    monkeypatch.setattr(source_module, "PSF_LAM", 0.0)  # the retry path
     asked = _failing_at(monkeypatch, "resample", bad)
     with pytest.warns(RuntimeWarning, match="stand-in"):  # passed on
         values, diag = src4.field("pr", "PT1H")
@@ -452,11 +505,23 @@ def test_psf_retried_with_damping(src4, monkeypatch, bad, converged) -> None:
 
 def test_psf_not_retried_when_converged(src4, monkeypatch) -> None:
     pytest.importorskip("healpix_resample.psf").PSFConvergenceWarning
+    monkeypatch.setattr(source_module, "PSF_LAM", 0.0)
     asked = _failing_at(monkeypatch, "resample", ())
     _, diag = src4.field("pr", "PT1H")
     assert asked == [0.0]
     assert diag["lam_used"] == 0.0
     assert diag["lam_retried"] is False and diag["converged"] is True
+
+
+def test_psf_damped_by_default(src4, monkeypatch) -> None:
+    """healpix-convert #183: the first fit is already damped, with the value
+    of the ERA5 HK27 trial, so it is not redone."""
+    pytest.importorskip("healpix_resample.psf").PSFConvergenceWarning
+    assert source_module.PSF_LAM == 0.03
+    asked = _failing_at(monkeypatch, "resample", ())
+    _, diag = src4.field("pr", "PT1H")
+    assert asked == [0.03]
+    assert diag["lam_used"] == 0.03 and diag["lam_retried"] is False
 
 
 def test_vector_psf_retried_with_damping(src4, monkeypatch) -> None:
@@ -467,6 +532,7 @@ def test_vector_psf_retried_with_damping(src4, monkeypatch) -> None:
     from healpix_resample import PSFResampler
 
     pytest.importorskip("healpix_resample.psf").PSFConvergenceWarning
+    monkeypatch.setattr(source_module, "PSF_LAM", 0.0)  # the retry path
     if not hasattr(PSFResampler, "resample_vector"):
 
         def resample_vector(self, u, v, **kw):
