@@ -204,3 +204,40 @@ def test_masked_resampler_cached_per_mask(monkeypatch) -> None:
     assert a is b  # same mask, shared
     assert c is not a  # the mask changed
     assert built == [7, 5]
+
+
+def test_resampler_cache_keyed_on_coordinates(monkeypatch) -> None:
+    built = []
+
+    class FakePSF:
+        def __init__(self, lon_deg, lat_deg, level, threshold, verbose):
+            built.append((lon_deg[0], level, threshold))
+
+    monkeypatch.setattr(era5, "PSFResampler", FakePSF)
+    monkeypatch.setattr(era5, "_resampler_cache", {})
+    lon, lat = np.arange(4.0), np.zeros(4)
+    a = era5._get_resampler(lon, lat)
+    assert era5._get_resampler(lon.copy(), lat.copy()) is a  # same points
+    assert era5._get_resampler(lon + 1.0, lat) is not a  # other points
+    assert era5._get_resampler(lon, lat, level=6) is not a
+    assert era5._get_resampler(lon, lat, threshold=0.1) is not a
+    assert len(built) == 4
+
+
+def test_one_eda_member_requested_and_named() -> None:
+    default = ERA5Converter(date="2026-08-12")
+    assert default.requests()[ENDA_GROUP]["number"] == "0"
+    assert default.requests()[ENDA_GROUP]["grid"] == "N160"
+    other = ERA5Converter(date="2026-08-12", numbers=[3])
+    assert other.requests()[ENDA_GROUP]["number"] == "3"
+    assert other.grib_paths()[ENDA_GROUP] != default.grib_paths()[ENDA_GROUP]
+    with pytest.raises(ValueError, match="one EDA member"):
+        ERA5Converter(date="2026-08-12", numbers=[0, 1])
+
+
+@pytest.mark.usefixtures("no_psf")
+def test_member_asked_for_is_written(tmp_path) -> None:
+    # the GRIB holds members 0-9 (as an old cache file would): member 3 is kept
+    out, _ = _convert(tmp_path, numbers=[3])
+    t2m = zarr.open_group(out, mode="r")[ENDA_GROUP]["t2m"][:]
+    np.testing.assert_array_equal(t2m, _value(167, 0, 3))
